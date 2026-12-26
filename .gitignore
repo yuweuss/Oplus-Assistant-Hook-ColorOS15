@@ -1,0 +1,10 @@
+build/
+dist/
+tools/
+*.apk
+!orig/Oplus_Assistant_Hook.apk
+*.idsig
+*.keystore
+__pycache__/
+*.pyc
+.DS_Store

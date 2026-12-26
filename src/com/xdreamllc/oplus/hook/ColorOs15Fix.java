@@ -1,0 +1,1176 @@
+package com.xdreamllc.oplus.hook;
+
+import android.app.ActivityManager;
+import android.app.KeyguardManager;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.Message;
+import android.os.PowerManager;
+import android.os.Process;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.Log;
+import io.github.libxposed.api.XposedInterface;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import t3.c;
+
+public final class ColorOs15Fix {
+    private static final String TAG = "OplusAssistantHook";
+    public static final String GSA_PKG = "com.google.android.googlequicksearchbox";
+    public static final String GSA_VIS = "com.google.android.googlequicksearchbox/com.google.android.voiceinteraction.GsaVoiceInteractionService";
+    public static final String GSA_VIS_CLASS = "com.google.android.voiceinteraction.GsaVoiceInteractionService";
+    public static final String GSA_VRS = "com.google.android.googlequicksearchbox/com.google.android.voicesearch.serviceapi.GoogleRecognitionService";
+    public static final String GSA_FLOATY = "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.floaty.activity.FloatyActivity";
+    public static final String GSA_C2S_CLASS = "com.google.android.apps.lens.ContextualSearchEntrypoint";
+
+    private static final int MSG_POWER_LONG_PRESS_FOR_SPEECH = 1011;
+    // 900ms buffer prevents consecutive rapid presses from colliding inside GSA's :search process
+    private static final long POWER_DEBOUNCE_MS = 900L;
+    private static final long GESTURE_DEBOUNCE_MS = 500L;
+
+    private static volatile long lastPowerTriggerMs = 0L;
+    private static volatile long lastGestureTriggerMs = 0L;
+    private static volatile long lastC2sServerMs = 0L;
+    private static final AtomicBoolean GEMINI_BUSY = new AtomicBoolean(false);
+    private static volatile Field cachedRequestIntentField = null;
+
+    private ColorOs15Fix() {
+    }
+
+    public static void logD(String msg) {
+        XposedInterface api = XposedApi.INSTANCE.frameworkOrNull();
+        if (api != null) {
+            api.log(3, TAG, msg);
+        } else {
+            Log.d(TAG, msg);
+        }
+    }
+
+    public static void logE(String msg, Throwable tr) {
+        XposedInterface api = XposedApi.INSTANCE.frameworkOrNull();
+        if (api != null) {
+            if (tr != null) {
+                api.log(6, TAG, msg, tr);
+            } else {
+                api.log(6, TAG, msg);
+            }
+        } else {
+            if (tr != null) {
+                Log.e(TAG, msg, tr);
+            } else {
+                Log.e(TAG, msg);
+            }
+        }
+    }
+
+    // ==================== UI Status & Settings Helper ====================
+
+    public static boolean isAssistantProperlyConfigured(Context context) {
+        if (context == null) {
+            return false;
+        }
+        try {
+            ContentResolver cr = context.getContentResolver();
+            String assistant = Settings.Secure.getString(cr, "assistant");
+            String vis = Settings.Secure.getString(cr, "voice_interaction_service");
+            if (assistant == null || !assistant.startsWith(GSA_PKG)) {
+                return false;
+            }
+            if (vis == null || !vis.startsWith(GSA_PKG)) {
+                return false;
+            }
+            return true;
+        } catch (Throwable tr) {
+            return false;
+        }
+    }
+
+    public static void applyGoogleVoiceSettings(Context context) {
+        if (context == null) {
+            return;
+        }
+        try {
+            ContentResolver cr = context.getContentResolver();
+            Settings.Secure.putString(cr, "assistant", GSA_VIS);
+            Settings.Secure.putString(cr, "voice_recognition_service", GSA_VRS);
+            Settings.Secure.putString(cr, "voice_interaction_service", GSA_VIS);
+            logD("Applied Google assistant + voice_interaction_service + voice_recognition_service");
+        } catch (Throwable tr) {
+            logE("applyGoogleVoiceSettings failed: " + tr.getMessage(), null);
+        }
+    }
+
+    public static boolean ensureGoogleVoiceSettings(Context context, boolean forceToggleVis) {
+        if (context == null || !isPackageInstalled(context, GSA_PKG)) {
+            return false;
+        }
+        boolean repaired = false;
+        try {
+            ContentResolver cr = context.getContentResolver();
+            String assistant = Settings.Secure.getString(cr, "assistant");
+            String vrs = Settings.Secure.getString(cr, "voice_recognition_service");
+            String vis = Settings.Secure.getString(cr, "voice_interaction_service");
+
+            if (assistant == null || !assistant.startsWith(GSA_PKG)) {
+                Settings.Secure.putString(cr, "assistant", GSA_VIS);
+                repaired = true;
+            }
+            if (vrs == null || !vrs.startsWith(GSA_PKG)) {
+                Settings.Secure.putString(cr, "voice_recognition_service", GSA_VRS);
+            }
+            if (forceToggleVis) {
+                Settings.Secure.putString(cr, "voice_interaction_service", "");
+                try {
+                    Thread.sleep(40L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                Settings.Secure.putString(cr, "voice_interaction_service", GSA_VIS);
+                repaired = true;
+                logD("Force-toggled voice_interaction_service to rebind VIMS");
+            } else if (vis == null || !vis.startsWith(GSA_PKG)) {
+                Settings.Secure.putString(cr, "voice_interaction_service", GSA_VIS);
+                repaired = true;
+                logD("Self-healed empty/non-GSA voice_interaction_service -> " + GSA_VIS);
+            }
+        } catch (Throwable tr) {
+            logE("ensureGoogleVoiceSettings error: " + tr.getMessage(), null);
+        }
+        return repaired;
+    }
+
+    private static boolean isPackageInstalled(Context context, String pkg) {
+        try {
+            PackageManager pm = context.getPackageManager();
+            // 0x000C0000 = MATCH_DIRECT_BOOT_AWARE | MATCH_DIRECT_BOOT_UNAWARE
+            return pm != null && pm.getPackageInfo(pkg, 0x000C0000) != null;
+        } catch (Throwable tr) {
+            return false;
+        }
+    }
+
+    // ==================== Boot & User-Unlock Self-Heal ====================
+
+    public static void onSystemReady() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Context ctx = SystemContextHooker.INSTANCE.getContext();
+                    if (ctx != null) {
+                        try {
+                            IntentFilter filter = new IntentFilter("android.intent.action.USER_UNLOCKED");
+                            ctx.registerReceiver(new BroadcastReceiver() {
+                                @Override
+                                public void onReceive(Context c, Intent intent) {
+                                    healAndBindAsync("USER_UNLOCKED");
+                                }
+                            }, filter);
+                            logD("Registered USER_UNLOCKED self-heal receiver");
+                        } catch (Throwable tr) {
+                            logE("registerReceiver USER_UNLOCKED failed: " + tr.getMessage(), null);
+                        }
+                    }
+                    Thread.sleep(2500L);
+                    healAndBindAsync("systemReady+2.5s");
+                } catch (Throwable tr) {
+                    logE("onSystemReady self-heal failed: " + tr.getMessage(), null);
+                }
+            }
+        }, "OplusHook-BootHeal");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    static void healAndBindAsync(final String reason) {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (HookGuard.INSTANCE.powerMode() != 0) {
+                        return;
+                    }
+                    Context ctx = SystemContextHooker.INSTANCE.getContext();
+                    if (ctx == null) {
+                        return;
+                    }
+                    long token = Binder.clearCallingIdentity();
+                    try {
+                        ensureGoogleVoiceSettings(ctx, false);
+                        Object vims = getVimsInterface();
+                        if (vims != null && !isGsaActiveInVims(vims)) {
+                            logD("VIMS inactive on " + reason + "; toggling VIS to trigger bind");
+                            ensureGoogleVoiceSettings(ctx, true);
+                        } else {
+                            logD("VIMS verified active on " + reason);
+                        }
+                    } finally {
+                        Binder.restoreCallingIdentity(token);
+                    }
+                } catch (Throwable tr) {
+                    logE("healAndBindAsync(" + reason + ") error: " + tr.getMessage(), null);
+                }
+            }
+        }, "OplusHook-HealBind");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // ==================== VIMS Protection + Lockscreen Whitelist + Anti-Zombie Shield ====================
+
+    public static void hookVimsProtection(ClassLoader cl) {
+        XposedApi api = XposedApi.INSTANCE;
+        try {
+            Class<?> stubCls = api.findClass("com.android.server.voiceinteraction.VoiceInteractionManagerService$VoiceInteractionManagerServiceStub", cl);
+            if (stubCls != null) {
+                int c1 = api.hookAllMethods(stubCls, "setCurInteractor", new HookCallback(10));
+                int c2 = api.hookAllMethods(stubCls, "handleUserStop", new HookCallback(11));
+                logD("Hooked VIMS protection: setCurInteractor=" + c1 + ", handleUserStop=" + c2);
+            } else {
+                logE("VimsProtection: VoiceInteractionManagerServiceStub not found", null);
+            }
+        } catch (Throwable tr) {
+            logE("hookVimsProtection failed: " + tr.getMessage(), tr);
+        }
+
+        // Unblock ColorOS 15 OplusInterceptLockScreenWindow so Gemini FloatyActivity can render on lockscreen!
+        try {
+            Class<?> lockWinCls = api.findClass("com.android.server.wm.OplusInterceptLockScreenWindow", cl);
+            if (lockWinCls != null) {
+                int c3 = api.hookAllMethods(lockWinCls, "preCheckInterceptCondition", new HookCallback(12));
+                logD("Hooked OplusInterceptLockScreenWindow.preCheckInterceptCondition=" + c3);
+            }
+        } catch (Throwable tr) {
+            logE("Hook OplusInterceptLockScreenWindow failed: " + tr.getMessage(), null);
+        }
+
+        // Anti-Zombie Shield: prevent delayed/queued GSA FloatyActivity from stealing screen after Circle to Search!
+        try {
+            Class<?> starterCls = api.findClass("com.android.server.wm.ActivityStarter", cl);
+            if (starterCls != null) {
+                int c4 = api.hookAllMethods(starterCls, "executeRequest", new HookCallback(13));
+                logD("Hooked ActivityStarter.executeRequest anti-zombie shield=" + c4);
+            }
+        } catch (Throwable tr) {
+            logE("Hook ActivityStarter.executeRequest failed: " + tr.getMessage(), null);
+        }
+    }
+
+    static Object onSetCurInteractor(XposedInterface.Chain chain) throws Throwable {
+        try {
+            Object arg0 = chain.getArg(0);
+            if (arg0 == null && HookGuard.INSTANCE.powerMode() == 0) {
+                Context ctx = SystemContextHooker.INSTANCE.getContext();
+                if (ctx != null && isPackageInstalled(ctx, GSA_PKG)) {
+                    logD("VIMS tried to clear voice_interaction_service (setCurInteractor null); preserving Google");
+                    long token = Binder.clearCallingIdentity();
+                    try {
+                        ensureGoogleVoiceSettings(ctx, false);
+                    } finally {
+                        Binder.restoreCallingIdentity(token);
+                    }
+                    return null;
+                }
+            }
+        } catch (Throwable tr) {
+            logE("onSetCurInteractor error: " + tr.getMessage(), null);
+        }
+        return chain.proceed();
+    }
+
+    static Object onHandleUserStop(XposedInterface.Chain chain) throws Throwable {
+        Object res = chain.proceed();
+        try {
+            Object arg0 = chain.getArg(0);
+            if (GSA_PKG.equals(arg0) && HookGuard.INSTANCE.powerMode() == 0) {
+                final Object stubObj = chain.getThisObject();
+                Thread t = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Thread.sleep(350L);
+                            Context ctx = SystemContextHooker.INSTANCE.getContext();
+                            long token = Binder.clearCallingIdentity();
+                            try {
+                                if (ctx != null) {
+                                    ensureGoogleVoiceSettings(ctx, false);
+                                }
+                                if (stubObj != null) {
+                                    Method m = findMethod(stubObj.getClass(), "switchImplementationIfNeeded", Boolean.TYPE);
+                                    if (m != null) {
+                                        m.invoke(stubObj, Boolean.TRUE);
+                                        logD("Rebound VIMS Google service after background cleanup");
+                                    }
+                                }
+                            } finally {
+                                Binder.restoreCallingIdentity(token);
+                            }
+                        } catch (Throwable tr) {
+                            logE("handleUserStop recovery error: " + tr.getMessage(), null);
+                        }
+                    }
+                }, "OplusHook-VimsRebind");
+                t.setDaemon(true);
+                t.start();
+            }
+        } catch (Throwable tr) {
+            logE("onHandleUserStop error: " + tr.getMessage(), null);
+        }
+        return res;
+    }
+
+    static Object onPreCheckLockscreenIntercept(XposedInterface.Chain chain) throws Throwable {
+        try {
+            Object pkgObj = chain.getArg(1);
+            if (GSA_PKG.equals(pkgObj)) {
+                HookGuard guard = HookGuard.INSTANCE;
+                if (guard.shouldInterceptPowerButton() || guard.shouldInterceptGestureBar()) {
+                    // Return false => treat GSA like a trusted system assistant on lockscreen (never hide FloatyActivity!)
+                    return Boolean.FALSE;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return chain.proceed();
+    }
+
+    static Object onActivityStarterExecuteRequest(XposedInterface.Chain chain) throws Throwable {
+        long c2sMs = lastC2sServerMs;
+        if (c2sMs != 0L && c2sMs > lastPowerTriggerMs) {
+            long age = SystemClock.uptimeMillis() - c2sMs;
+            if (age < 25000L) {
+                try {
+                    Object req = chain.getArg(0);
+                    if (req != null) {
+                        Intent intent = extractRequestIntent(req);
+                        if (intent != null) {
+                            ComponentName cn = intent.getComponent();
+                            if (cn != null && GSA_FLOATY.equals(cn.getClassName())) {
+                                Context ctx = SystemContextHooker.INSTANCE.getContext();
+                                if (age < 4500L || isTopTaskMatching(ctx, GSA_C2S_CLASS)) {
+                                    logD("Blocked zombie FloatyActivity from stealing screen from Circle to Search (age=" + age + "ms)");
+                                    hideCurrentVimsSessionAsync();
+                                    return Integer.valueOf(0);
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return chain.proceed();
+    }
+
+    private static Intent extractRequestIntent(Object req) {
+        try {
+            Field f = cachedRequestIntentField;
+            if (f == null) {
+                f = req.getClass().getDeclaredField("intent");
+                f.setAccessible(true);
+                cachedRequestIntentField = f;
+            }
+            Object val = f.get(req);
+            return (val instanceof Intent) ? (Intent) val : null;
+        } catch (Throwable tr) {
+            return null;
+        }
+    }
+
+    // Called inside system_server right when ContextualSearchManagerStub.startContextualSearch begins
+    public static void onServerStartContextualSearch() {
+        lastC2sServerMs = SystemClock.uptimeMillis();
+        long token = Binder.clearCallingIdentity();
+        try {
+            Context ctx = SystemContextHooker.INSTANCE.getContext();
+            Object vims = getVimsInterface();
+            hideCurrentVimsSession(vims);
+            int removed = removeTasksMatching(ctx, GSA_FLOATY);
+            if (removed > 0) {
+                logD("Purged " + removed + " active/zombie Gemini FloatyActivity task(s) before Circle to Search");
+            }
+        } catch (Throwable tr) {
+            logE("onServerStartContextualSearch cleanup error: " + tr.getMessage(), null);
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    // ==================== SystemUI Gesture Bar (ColorOS 15 + 14) ====================
+
+    public static void hookGestureBar(ClassLoader cl) {
+        XposedApi api = XposedApi.INSTANCE;
+        int totalHooked = 0;
+
+        Class<?> controllerCls = api.findClass("com.oplus.systemui.navigationbar.gesture.otherbusiness.GestureHomeHandleEventController", cl);
+        if (controllerCls != null) {
+            int n1 = api.hookAllMethods(controllerCls, "hasListeners", new HookCallback(20));
+            int n2 = api.hookAllMethods(controllerCls, "onLongClick", new HookCallback(21));
+            totalHooked += (n1 + n2);
+            logD("GestureBarHooker(COS15): hooked GestureHomeHandleEventController hasListeners=" + n1 + ", onLongClick=" + n2);
+        }
+
+        Class<?> speedCls = api.findClass("com.oplus.systemui.navigationbar.gesture.otherbusiness.SpeedChassistMainBusiness", cl);
+        if (speedCls != null) {
+            int n3 = api.hookAllMethods(speedCls, "onHomeHandlerLongPress", new HookCallback(22));
+            totalHooked += n3;
+            logD("GestureBarHooker(COS15): hooked SpeedChassistMainBusiness.onHomeHandlerLongPress=" + n3);
+        }
+
+        Class<?> ocrCls = api.findClass("com.oplus.systemui.navigationbar.ocrscreen.OplusOcrScreenBusiness", cl);
+        if (ocrCls != null) {
+            int n4 = api.hookAllMethods(ocrCls, "onLongPressed", new HookCallback(22));
+            totalHooked += n4;
+            logD("GestureBarHooker(COS14): hooked OplusOcrScreenBusiness.onLongPressed=" + n4);
+        }
+
+        if (totalHooked == 0) {
+            logE("GestureBarHooker: no gesture bar target classes found in SystemUI", null);
+        }
+    }
+
+    static Object onGestureHasListeners(XposedInterface.Chain chain) throws Throwable {
+        if (HookGuard.INSTANCE.shouldInterceptGestureBar()) {
+            return Boolean.TRUE;
+        }
+        return chain.proceed();
+    }
+
+    static Object onGestureLongPress(XposedInterface.Chain chain, int entryPoint) throws Throwable {
+        if (!HookGuard.INSTANCE.shouldInterceptGestureBar()) {
+            return chain.proceed();
+        }
+        handleCircleToSearchTrigger(chain.getThisObject(), entryPoint);
+        return null;
+    }
+
+    private static void handleCircleToSearchTrigger(Object thisObj, final int entryPoint) {
+        long now = SystemClock.uptimeMillis();
+        long prev = lastGestureTriggerMs;
+        if (prev != 0L && (now - prev) < GESTURE_DEBOUNCE_MS) {
+            logD("CircleToSearch debounced (" + (now - prev) + "ms)");
+            return;
+        }
+        lastGestureTriggerMs = now;
+
+        Context ctx = resolveContext(thisObj);
+        if (ctx != null) {
+            w3.a.L(ctx);
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                triggerCircleToSearch(entryPoint);
+            }
+        }, "OplusHook-C2S");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // ==================== Power Button & Virtual Home Key (system_server) ====================
+
+    public static void hookButtons(ClassLoader cl) {
+        XposedApi api = XposedApi.INSTANCE;
+
+        try {
+            Class<?> speechCls = api.findClass("com.android.server.policy.PhoneWindowManagerExtImpl$OplusSpeechHandler", cl);
+            if (speechCls != null) {
+                Method m = api.getMethod(speechCls, "handleMessage", Message.class);
+                api.hook(m, new HookCallback(30));
+                logD("Hooked OplusSpeechHandler.handleMessage");
+            } else {
+                logE("OplusSpeechHandler class not found", null);
+            }
+        } catch (Throwable tr) {
+            logE("Hook OplusSpeechHandler failed: " + tr.getMessage(), null);
+        }
+
+        try {
+            Class<?> homeCls = api.findClass("com.android.server.policy.PhoneWindowManagerExtImpl$HomeKeyLongPressRunnable", cl);
+            if (homeCls != null) {
+                Method m = api.getMethod(homeCls, "run");
+                api.hook(m, new HookCallback(31));
+                logD("Hooked HomeKeyLongPressRunnable.run (3-button Home key)");
+            }
+        } catch (Throwable tr) {
+            logE("Hook HomeKeyLongPressRunnable failed: " + tr.getMessage(), null);
+        }
+
+        try {
+            Class<?> pwmCls = api.findClass("com.android.server.policy.PhoneWindowManager", cl);
+            if (pwmCls != null) {
+                Method m = findMethod(pwmCls, "powerLongPress", Long.TYPE);
+                if (m != null) {
+                    api.deoptimize(m);
+                    api.hook(m, new HookCallback(32));
+                    logD("Hooked PhoneWindowManager.powerLongPress(long) [assist-only filter]");
+                }
+            }
+        } catch (Throwable tr) {
+            logD("Optional PhoneWindowManager.powerLongPress(long) hook skipped: " + tr.getMessage());
+        }
+    }
+
+    static Object onOplusSpeechMessage(XposedInterface.Chain chain) throws Throwable {
+        try {
+            Object arg0 = chain.getArg(0);
+            Message msg = (arg0 instanceof Message) ? (Message) arg0 : null;
+            if (msg != null && msg.what == MSG_POWER_LONG_PRESS_FOR_SPEECH && HookGuard.INSTANCE.shouldInterceptPowerButton()) {
+                Object handlerObj = chain.getThisObject();
+                Object extImpl = getOuterInstance(handlerObj);
+                if (extImpl != null) {
+                    setBooleanField(extImpl, "mClearPowerKeyDownRecord", true);
+                    setBooleanField(extImpl, "mSpeechLongPressHandled", true);
+                }
+                handlePowerLongPress();
+                return null;
+            }
+        } catch (Throwable tr) {
+            logE("onOplusSpeechMessage error: " + tr.getMessage(), null);
+        }
+        return chain.proceed();
+    }
+
+    static Object onHomeKeyLongPress(XposedInterface.Chain chain) throws Throwable {
+        try {
+            if (HookGuard.INSTANCE.shouldInterceptGestureBar()) {
+                Object runnableObj = chain.getThisObject();
+                Object extImpl = getOuterInstance(runnableObj);
+                if (extImpl != null) {
+                    setBooleanField(extImpl, "mHomeConsumed", true);
+                }
+                logD("3-button Home long-press intercepted -> Circle to Search");
+                handleCircleToSearchTrigger(extImpl, 2);
+                return null;
+            }
+        } catch (Throwable tr) {
+            logE("onHomeKeyLongPress error: " + tr.getMessage(), null);
+        }
+        return chain.proceed();
+    }
+
+    static Object onAospPowerLongPress(XposedInterface.Chain chain) throws Throwable {
+        try {
+            if (HookGuard.INSTANCE.shouldInterceptPowerButton()) {
+                Object pwm = chain.getThisObject();
+                if (pwm != null) {
+                    Method m = findMethod(pwm.getClass(), "getResolvedLongPressOnPowerBehavior");
+                    if (m != null) {
+                        Object res = m.invoke(pwm);
+                        int behavior = (res instanceof Integer) ? ((Integer) res).intValue() : -1;
+                        if (behavior == 4 || behavior == 5) {
+                            setBooleanField(pwm, "mPowerKeyHandled", true);
+                            handlePowerLongPress();
+                            return null;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable tr) {
+            logE("onAospPowerLongPress error: " + tr.getMessage(), null);
+        }
+        return chain.proceed();
+    }
+
+    // ==================== Gemini & Circle to Search Core Execution ====================
+
+    private static void handlePowerLongPress() {
+        final int mode = HookGuard.INSTANCE.powerMode();
+        if (mode == -1) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        long prev = lastPowerTriggerMs;
+        if (prev != 0L && (now - prev) < POWER_DEBOUNCE_MS) {
+            logD("Power long-press buffered/debounced: " + (now - prev) + "ms");
+            return;
+        }
+        if (mode == 0 && GEMINI_BUSY.get()) {
+            logD("Gemini invocation already in progress; skipping overlapping press");
+            return;
+        }
+        lastPowerTriggerMs = now;
+
+        final Context ctx = SystemContextHooker.INSTANCE.getContext();
+        if (ctx != null) {
+            w3.a.L(ctx);
+        }
+
+        if (mode == 1) {
+            onServerStartContextualSearch();
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    triggerCircleToSearch(2);
+                }
+            }, "OplusHook-PowerC2S");
+            t.setDaemon(true);
+            t.start();
+            return;
+        }
+
+        if (mode == 0) {
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    triggerGeminiWorker(ctx);
+                }
+            }, "OplusHook-Gemini");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    public static void triggerCircleToSearch(int entryPoint) {
+        try {
+            IBinder binder = getServiceBinder("contextual_search");
+            if (binder == null) {
+                logE("ContextualSearchService binder is null", null);
+                return;
+            }
+            Class<?> stubCls = Class.forName("android.app.contextualsearch.IContextualSearchManager$Stub");
+            Object service = stubCls.getMethod("asInterface", IBinder.class).invoke(null, binder);
+            Class<?> ifaceCls = Class.forName("android.app.contextualsearch.IContextualSearchManager");
+            logD("triggerCircleToSearch(entryPoint=" + entryPoint + ") UID=" + Process.myUid());
+            ifaceCls.getDeclaredMethod("startContextualSearch", Integer.TYPE).invoke(service, Integer.valueOf(entryPoint));
+            logD("Triggered Circle to Search successfully");
+        } catch (Throwable tr) {
+            logE("triggerCircleToSearch failed, falling back to w3.a.W()", tr);
+            w3.a.W();
+        }
+    }
+
+    private static void triggerGeminiWorker(Context ctx) {
+        if (!GEMINI_BUSY.compareAndSet(false, true)) {
+            return;
+        }
+        if (ctx == null) {
+            ctx = resolveContext(null);
+        }
+        if (ctx == null) {
+            GEMINI_BUSY.set(false);
+            logE("No Context available for Gemini trigger", null);
+            return;
+        }
+
+        long token = Binder.clearCallingIdentity();
+        ServiceConnection holdConn = null;
+        boolean holdBound = false;
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService("power");
+            KeyguardManager km = (KeyguardManager) ctx.getSystemService("keyguard");
+            boolean interactive = (pm == null) || pm.isInteractive();
+            boolean keyguardLocked = (km != null) && km.isKeyguardLocked();
+
+            // 1. Always wake display & keep bright when invoked from screen-off / Dozing / Lockscreen
+            if ((!interactive || keyguardLocked) && pm != null) {
+                try {
+                    // FULL_WAKE_LOCK (0x1a) | ACQUIRE_CAUSES_WAKEUP (0x10000000) | ON_AFTER_RELEASE (0x20000000)
+                    PowerManager.WakeLock wl = pm.newWakeLock(0x3000001a, "OplusAssistantHook:GeminiWake");
+                    wl.setReferenceCounted(false);
+                    wl.acquire(4500L);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    Method wakeUp = findMethod(pm.getClass(), "wakeUp", Long.TYPE, Integer.TYPE, String.class);
+                    if (wakeUp != null) {
+                        wakeUp.invoke(pm, Long.valueOf(SystemClock.uptimeMillis()), Integer.valueOf(2), "android.policy:POWER");
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (!interactive) {
+                    try {
+                        Thread.sleep(50L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+
+            boolean settingsRepaired = ensureGoogleVoiceSettings(ctx, false);
+            Object vims = getVimsInterface();
+
+            // 2. Mutual Exclusion & Zombie Cleanup before invocation
+            int removedC2s = removeTasksMatching(ctx, GSA_C2S_CLASS);
+            if (removedC2s > 0) {
+                logD("Closed " + removedC2s + " Circle to Search task(s) before Gemini");
+            }
+
+            int existingFloaty = removeTasksMatching(ctx, GSA_FLOATY);
+            boolean sessionWasRunning = isVimsSessionRunning(vims);
+            if (existingFloaty > 0 || sessionWasRunning) {
+                hideCurrentVimsSession(vims);
+                logD("Cleaned stale Gemini state before fresh launch (tasks=" + existingFloaty + ", sessionRunning=" + sessionWasRunning + ")");
+                try {
+                    Thread.sleep(55L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+            // Refresh keyguard state after wake
+            keyguardLocked = (km != null) && km.isKeyguardLocked();
+
+            // 3. Fast-Path VIMS.showSession + Tight 45ms Polling Verification (<100ms lockscreen pass-through)
+            if (vims != null && !settingsRepaired && isGsaActiveInVims(vims)) {
+                if (w3.a.D(vims, buildAssistBundle(keyguardLocked))) {
+                    logD("Dispatched fast-path VIMS.showSession (locked=" + keyguardLocked + ")");
+                    int maxPolls = keyguardLocked ? 5 : 10; // 225ms on lockscreen, 450ms unlocked
+                    for (int poll = 0; poll < maxPolls; poll++) {
+                        try {
+                            Thread.sleep(45L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        if (lastC2sServerMs > lastPowerTriggerMs) {
+                            return;
+                        }
+                        if (isTopTaskMatching(ctx, GSA_FLOATY)) {
+                            logD("Verified FloatyActivity reached foreground in ~" + ((poll + 1) * 45) + "ms");
+                            return;
+                        }
+                    }
+                    if (lastC2sServerMs > lastPowerTriggerMs) {
+                        return;
+                    }
+                    if (keyguardLocked) {
+                        // Lockscreen instant fallback: skip slow cold-bind retry loop and pop FloatyActivity directly (~13ms)
+                        logD("Lockscreen fast-path exceeded 225ms (cold GSA); jumping straight to direct FloatyActivity launch");
+                        hideCurrentVimsSession(vims);
+                        if (launchGeminiFallbackActivity(ctx)) {
+                            return;
+                        }
+                    } else {
+                        logD("FloatyActivity did not reach top within 450ms (session wedged); resetting session cleanly");
+                        hideCurrentVimsSession(vims);
+                        removeTasksMatching(ctx, GSA_FLOATY);
+                        try {
+                            Thread.sleep(80L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            }
+
+            // 4. Cold-Bind / Session Reset Recovery Path (never forceStopPackage!)
+            final CountDownLatch latch = new CountDownLatch(1);
+            holdConn = new ServiceConnection() {
+                @Override
+                public void onServiceConnected(ComponentName name, IBinder service) {
+                    latch.countDown();
+                }
+
+                @Override
+                public void onServiceDisconnected(ComponentName name) {
+                }
+            };
+
+            try {
+                Intent bindIntent = new Intent("android.service.voice.VoiceInteractionService");
+                bindIntent.setComponent(new ComponentName(GSA_PKG, GSA_VIS_CLASS));
+                holdBound = ctx.bindService(bindIntent, holdConn, 65);
+            } catch (Throwable tr) {
+                logE("Cold-bind GsaVoiceInteractionService error: " + tr.getMessage(), null);
+            }
+
+            if (holdBound) {
+                latch.await(550L, TimeUnit.MILLISECONDS);
+            }
+
+            if (vims == null) {
+                vims = getVimsInterface();
+            }
+            if (vims != null && !isGsaActiveInVims(vims)) {
+                ensureGoogleVoiceSettings(ctx, true);
+            }
+
+            if (vims != null) {
+                for (int attempt = 1; attempt <= 5; attempt++) {
+                    if (lastC2sServerMs > lastPowerTriggerMs) {
+                        return;
+                    }
+                    try {
+                        Thread.sleep(attempt == 1 ? 60L : 90L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    if (w3.a.D(vims, buildAssistBundle(keyguardLocked))) {
+                        logD("Dispatched recovery VIMS.showSession (attempt=" + attempt + ", locked=" + keyguardLocked + ")");
+                        try {
+                            Thread.sleep(420L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                        if (isTopTaskMatching(ctx, GSA_FLOATY) || lastC2sServerMs > lastPowerTriggerMs) {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // 5. Direct UID-1000 Activity Fallback (bypasses GSA session wedge & Hans background freeze)
+            if (lastC2sServerMs <= lastPowerTriggerMs && launchGeminiFallbackActivity(ctx)) {
+                return;
+            }
+            logE("All Gemini launch paths exhausted", null);
+        } catch (Throwable tr) {
+            logE("triggerGeminiWorker error: " + tr.getMessage(), tr);
+        } finally {
+            if (holdBound && holdConn != null) {
+                try {
+                    ctx.unbindService(holdConn);
+                } catch (Throwable ignored) {
+                }
+            }
+            Binder.restoreCallingIdentity(token);
+            GEMINI_BUSY.set(false);
+        }
+    }
+
+    private static Bundle buildAssistBundle(boolean keyguardLocked) {
+        // Lockscreen pass-through ("锁屏直通"):
+        // On ColorOS 15 CN, GSA RobinInvokerImpl silently ignores phone_state=2 even when lockscreen toggle is on,
+        // whereas phone_state=0 triggers RobinInvokerImpl#startRobin -> FloatyActivity in ~36ms over lockscreen!
+        Bundle b = new Bundle();
+        b.putInt("invocation_type", 6);
+        b.putLong("invocation_time_ms", SystemClock.elapsedRealtime());
+        b.putInt("invocation_phone_state", keyguardLocked ? 0 : 5);
+        b.putLong("android.intent.extra.TIME", SystemClock.uptimeMillis());
+        b.putInt("android.intent.extra.ASSIST_INPUT_DEVICE_ID", -1);
+        b.putBoolean("xiaobu_trigger", true);
+        return b;
+    }
+
+    // ==================== VIMS & ActivityTaskManager Cleanup Helpers ====================
+
+    private static Object getVimsInterface() {
+        try {
+            IBinder b = getServiceBinder("voiceinteraction");
+            if (b == null) {
+                return null;
+            }
+            Class<?> stub = Class.forName("com.android.internal.app.IVoiceInteractionManagerService$Stub");
+            return stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+        } catch (Throwable tr) {
+            return null;
+        }
+    }
+
+    private static boolean isGsaActiveInVims(Object vims) {
+        if (vims == null) {
+            return false;
+        }
+        try {
+            Method m = vims.getClass().getMethod("getActiveServiceComponentName");
+            Object comp = m.invoke(vims);
+            if (comp instanceof ComponentName) {
+                return GSA_PKG.equals(((ComponentName) comp).getPackageName());
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean isVimsSessionRunning(Object vims) {
+        if (vims == null) {
+            return false;
+        }
+        try {
+            Method m = vims.getClass().getMethod("isSessionRunning");
+            Object res = m.invoke(vims);
+            return (res instanceof Boolean) && ((Boolean) res).booleanValue();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void hideCurrentVimsSession(Object vims) {
+        if (vims == null) {
+            return;
+        }
+        try {
+            Method m = vims.getClass().getMethod("hideCurrentSession");
+            m.invoke(vims);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void hideCurrentVimsSessionAsync() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long token = Binder.clearCallingIdentity();
+                try {
+                    hideCurrentVimsSession(getVimsInterface());
+                } finally {
+                    Binder.restoreCallingIdentity(token);
+                }
+            }
+        }, "OplusHook-HideVims");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static Object getAtmInterface() {
+        try {
+            IBinder b = getServiceBinder("activity_task");
+            if (b == null) {
+                return null;
+            }
+            Class<?> stub = Class.forName("android.app.IActivityTaskManager$Stub");
+            return stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+        } catch (Throwable tr) {
+            return null;
+        }
+    }
+
+    private static boolean isTopTaskMatching(Context ctx, String targetClassName) {
+        if (ctx == null) {
+            return false;
+        }
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService("activity");
+            if (am == null) {
+                return false;
+            }
+            List<ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(3);
+            if (tasks == null || tasks.isEmpty()) {
+                return false;
+            }
+            ActivityManager.RunningTaskInfo top = tasks.get(0);
+            if (top != null) {
+                if (top.topActivity != null && targetClassName.equals(top.topActivity.getClassName())) {
+                    return true;
+                }
+                if (top.baseActivity != null && targetClassName.equals(top.baseActivity.getClassName())) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static int removeTasksMatching(Context ctx, String targetClassName) {
+        if (ctx == null) {
+            return 0;
+        }
+        int removed = 0;
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService("activity");
+            if (am == null) {
+                return 0;
+            }
+            List<ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(12);
+            if (tasks == null || tasks.isEmpty()) {
+                return 0;
+            }
+            Object atm = null;
+            Method removeTaskMethod = null;
+            for (int i = 0; i < tasks.size(); i++) {
+                ActivityManager.RunningTaskInfo ti = tasks.get(i);
+                if (ti == null) {
+                    continue;
+                }
+                boolean match = (ti.topActivity != null && targetClassName.equals(ti.topActivity.getClassName()))
+                        || (ti.baseActivity != null && targetClassName.equals(ti.baseActivity.getClassName()));
+                if (match) {
+                    if (atm == null) {
+                        atm = getAtmInterface();
+                        if (atm != null) {
+                            removeTaskMethod = atm.getClass().getMethod("removeTask", Integer.TYPE);
+                        }
+                    }
+                    if (atm != null && removeTaskMethod != null) {
+                        removeTaskMethod.invoke(atm, Integer.valueOf(ti.taskId));
+                        removed++;
+                    }
+                }
+            }
+        } catch (Throwable tr) {
+            logE("removeTasksMatching error: " + tr.getMessage(), null);
+        }
+        return removed;
+    }
+
+    private static boolean launchGeminiFallbackActivity(Context ctx) {
+        try {
+            Intent floaty = new Intent(Intent.ACTION_ASSIST);
+            floaty.setComponent(new ComponentName(GSA_PKG, GSA_FLOATY));
+            // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TOP | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            floaty.addFlags(0x14200000);
+            ctx.startActivity(floaty);
+            logD("Triggered Gemini via direct FloatyActivity fallback");
+            return true;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent assist = new Intent(Intent.ACTION_ASSIST);
+            assist.setPackage(GSA_PKG);
+            assist.addFlags(0x10000000);
+            ctx.startActivity(assist);
+            logD("Triggered Gemini via ACTION_ASSIST fallback");
+            return true;
+        } catch (Throwable tr) {
+            logE("ACTION_ASSIST fallback failed: " + tr.getMessage(), null);
+            return false;
+        }
+    }
+
+    // ==================== Reflection Utilities ====================
+
+    private static IBinder getServiceBinder(String name) {
+        try {
+            Object b = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, name);
+            return (b instanceof IBinder) ? (IBinder) b : null;
+        } catch (Throwable tr) {
+            return null;
+        }
+    }
+
+    private static Context resolveContext(Object obj) {
+        try {
+            Object app = Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) {
+                return (Context) app;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (obj != null) {
+            String[] getters = {"getContext", "getMContext"};
+            for (int i = 0; i < getters.length; i++) {
+                try {
+                    Object res = obj.getClass().getMethod(getters[i]).invoke(obj);
+                    if (res instanceof Context) {
+                        return (Context) res;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            for (Class<?> c = obj.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                Field[] fields = c.getDeclaredFields();
+                for (int i = 0; i < fields.length; i++) {
+                    Field f = fields[i];
+                    if (Context.class.isAssignableFrom(f.getType())) {
+                        try {
+                            f.setAccessible(true);
+                            Object v = f.get(obj);
+                            if (v instanceof Context) {
+                                return (Context) v;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        return SystemContextHooker.INSTANCE.getContext();
+    }
+
+    private static Object getOuterInstance(Object inner) {
+        if (inner == null) {
+            return null;
+        }
+        try {
+            Field f = inner.getClass().getDeclaredField("this$0");
+            f.setAccessible(true);
+            return f.get(inner);
+        } catch (Throwable tr) {
+            return null;
+        }
+    }
+
+    private static void setBooleanField(Object target, String fieldName, boolean value) {
+        if (target == null) {
+            return;
+        }
+        for (Class<?> c = target.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                f.setBoolean(target, value);
+                return;
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable tr) {
+                return;
+            }
+        }
+    }
+
+    static Method findMethod(Class<?> cls, String name, Class<?>... params) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Method m = c.getDeclaredMethod(name, params);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+        return null;
+    }
+
+    public static final class HookCallback implements c {
+        private final int id;
+
+        public HookCallback(int id) {
+            this.id = id;
+        }
+
+        @Override
+        public Object g(Object arg) {
+            XposedInterface.Chain chain = (XposedInterface.Chain) arg;
+            try {
+                switch (this.id) {
+                    case 10:
+                        return onSetCurInteractor(chain);
+                    case 11:
+                        return onHandleUserStop(chain);
+                    case 12:
+                        return onPreCheckLockscreenIntercept(chain);
+                    case 13:
+                        return onActivityStarterExecuteRequest(chain);
+                    case 20:
+                        return onGestureHasListeners(chain);
+                    case 21:
+                        return onGestureLongPress(chain, 1);
+                    case 22:
+                        return onGestureLongPress(chain, 1);
+                    case 30:
+                        return onOplusSpeechMessage(chain);
+                    case 31:
+                        return onHomeKeyLongPress(chain);
+                    case 32:
+                        return onAospPowerLongPress(chain);
+                    default:
+                        return chain.proceed();
+                }
+            } catch (Throwable tr) {
+                logE("HookCallback(" + this.id + ") error: " + tr.getMessage(), tr);
+                try {
+                    return chain.proceed();
+                } catch (Throwable inner) {
+                    return null;
+                }
+            }
+        }
+    }
+
+}
