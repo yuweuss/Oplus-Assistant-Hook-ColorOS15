@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Binder;
 import android.os.Bundle;
@@ -20,6 +21,7 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.service.XposedService;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
@@ -37,6 +39,11 @@ public final class ColorOs15Fix {
     public static final String GSA_FLOATY = "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.floaty.activity.FloatyActivity";
     public static final String GSA_C2S_CLASS = "com.google.android.apps.lens.ContextualSearchEntrypoint";
 
+    public static final String ACTION_CONFIG_CHANGED = "com.xdreamllc.oplus.ACTION_CONFIG_CHANGED";
+    public static final String GLOBAL_KEY_POWER_MODE = "oplus_hook_power_mode";
+    public static final String GLOBAL_KEY_GESTURE_BAR = "oplus_hook_gesture_bar";
+    private static final int UNSET_SENTINEL = -999;
+
     private static final int MSG_POWER_LONG_PRESS_FOR_SPEECH = 1011;
     // 900ms buffer prevents consecutive rapid presses from colliding inside GSA's :search process
     private static final long POWER_DEBOUNCE_MS = 900L;
@@ -45,6 +52,11 @@ public final class ColorOs15Fix {
     private static volatile long lastPowerTriggerMs = 0L;
     private static volatile long lastGestureTriggerMs = 0L;
     private static volatile long lastC2sServerMs = 0L;
+    private static volatile Integer livePowerMode = null;
+    private static volatile Boolean liveGestureBar = null;
+    private static volatile Context sUiAppContext = null;
+    private static volatile Context sProcessContext = null;
+    private static final AtomicBoolean CONFIG_RECEIVER_REGISTERED = new AtomicBoolean(false);
     private static final AtomicBoolean GEMINI_BUSY = new AtomicBoolean(false);
     private static volatile Field cachedRequestIntentField = null;
 
@@ -163,6 +175,300 @@ public final class ColorOs15Fix {
         }
     }
 
+    // ==================== Real-Time Cross-Process Config Sync (UI <-> system_server <-> SystemUI) ====================
+
+    public static void onUiAppCreate(Context appCtx) {
+        if (appCtx != null) {
+            sUiAppContext = appCtx;
+            sProcessContext = appCtx;
+        }
+    }
+
+    public static p0.m makeToggleCardClickable(p0.m mod, final boolean currentChecked, final c onCheckedChange) {
+        if (mod == null || onCheckedChange == null) {
+            return mod;
+        }
+        return w3.a.q(mod, new t3.a() {
+            @Override
+            public Object b() {
+                onCheckedChange.g(Boolean.valueOf(!currentChecked));
+                return i3.l.a;
+            }
+        });
+    }
+
+    public static int uiGetPowerMode(d.a settings) {
+        Context ctx = sUiAppContext;
+        if (ctx != null) {
+            try {
+                int globalVal = Settings.Global.getInt(ctx.getContentResolver(), GLOBAL_KEY_POWER_MODE, UNSET_SENTINEL);
+                if (globalVal == -1 || globalVal == 0 || globalVal == 1) {
+                    return globalVal;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (settings != null) {
+            SharedPreferences remote = (SharedPreferences) settings.a;
+            if (remote != null && remote.contains("power_mode")) {
+                return remote.getInt("power_mode", -1);
+            }
+            SharedPreferences local = (SharedPreferences) settings.b;
+            if (local != null && local.contains("power_mode")) {
+                return local.getInt("power_mode", -1);
+            }
+            if (remote != null) {
+                return remote.getInt("power_mode", -1);
+            }
+        }
+        return -1;
+    }
+
+    public static boolean uiGetGestureEnabled(d.a settings) {
+        Context ctx = sUiAppContext;
+        if (ctx != null) {
+            try {
+                int globalVal = Settings.Global.getInt(ctx.getContentResolver(), GLOBAL_KEY_GESTURE_BAR, UNSET_SENTINEL);
+                if (globalVal == 0 || globalVal == 1) {
+                    return globalVal == 1;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (settings != null) {
+            SharedPreferences remote = (SharedPreferences) settings.a;
+            if (remote != null && remote.contains("gesture_bar_enabled")) {
+                return remote.getBoolean("gesture_bar_enabled", false);
+            }
+            SharedPreferences local = (SharedPreferences) settings.b;
+            if (local != null && local.contains("gesture_bar_enabled")) {
+                return local.getBoolean("gesture_bar_enabled", false);
+            }
+            if (remote != null) {
+                return remote.getBoolean("gesture_bar_enabled", false);
+            }
+        }
+        return false;
+    }
+
+    public static void uiOnServiceBind(d.a settings, XposedService service) {
+        if (settings == null) {
+            return;
+        }
+        SharedPreferences remote = null;
+        if (service != null) {
+            try {
+                remote = service.getRemotePreferences("oplus_hook_config");
+            } catch (Throwable ignored) {
+            }
+        }
+        settings.a = remote;
+        // Resolve authoritative state without letting stale local prefs overwrite newer remote/global state!
+        int mode = uiGetPowerMode(settings);
+        boolean gesture = uiGetGestureEnabled(settings);
+        SharedPreferences local = (SharedPreferences) settings.b;
+        if (local != null) {
+            try {
+                local.edit().putInt("power_mode", mode).putBoolean("gesture_bar_enabled", gesture).apply();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (remote != null) {
+            try {
+                remote.edit().putInt("power_mode", mode).putBoolean("gesture_bar_enabled", gesture).apply();
+            } catch (Throwable ignored) {
+            }
+        }
+        broadcastConfigChange(mode, gesture);
+    }
+
+    public static void uiSetPowerMode(d.a settings, int mode) {
+        livePowerMode = Integer.valueOf(mode);
+        boolean gesture = uiGetGestureEnabled(settings);
+        if (settings != null) {
+            SharedPreferences remote = (SharedPreferences) settings.a;
+            if (remote != null) {
+                try {
+                    remote.edit().putInt("power_mode", mode).apply();
+                } catch (Throwable ignored) {
+                }
+            }
+            SharedPreferences local = (SharedPreferences) settings.b;
+            if (local != null) {
+                try {
+                    local.edit().putInt("power_mode", mode).apply();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        broadcastConfigChange(mode, gesture);
+    }
+
+    public static void uiSetGestureEnabled(d.a settings, boolean enabled) {
+        liveGestureBar = Boolean.valueOf(enabled);
+        int mode = uiGetPowerMode(settings);
+        if (settings != null) {
+            SharedPreferences remote = (SharedPreferences) settings.a;
+            if (remote != null) {
+                try {
+                    remote.edit().putBoolean("gesture_bar_enabled", enabled).apply();
+                } catch (Throwable ignored) {
+                }
+            }
+            SharedPreferences local = (SharedPreferences) settings.b;
+            if (local != null) {
+                try {
+                    local.edit().putBoolean("gesture_bar_enabled", enabled).apply();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        broadcastConfigChange(mode, enabled);
+    }
+
+    private static void broadcastConfigChange(int mode, boolean gestureEnabled) {
+        Context ctx = sUiAppContext;
+        if (ctx == null) {
+            return;
+        }
+        try {
+            Intent intent = new Intent(ACTION_CONFIG_CHANGED);
+            intent.putExtra("power_mode", mode);
+            intent.putExtra("gesture_bar_enabled", gestureEnabled);
+            // FLAG_RECEIVER_REGISTERED_ONLY (0x40000000) | FLAG_RECEIVER_FOREGROUND (0x10000000)
+            intent.addFlags(0x50000000);
+            ctx.sendBroadcast(intent);
+        } catch (Throwable tr) {
+            logE("broadcastConfigChange failed: " + tr.getMessage(), null);
+        }
+    }
+
+    public static int getEffectivePowerMode() {
+        Integer cached = livePowerMode;
+        if (cached != null) {
+            return cached.intValue();
+        }
+        Context ctx = getAnyContext();
+        if (ctx != null) {
+            try {
+                int globalVal = Settings.Global.getInt(ctx.getContentResolver(), GLOBAL_KEY_POWER_MODE, UNSET_SENTINEL);
+                if (globalVal == -1 || globalVal == 0 || globalVal == 1) {
+                    return globalVal;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        SharedPreferences remote = w3.a.a;
+        if (remote != null) {
+            try {
+                return remote.getInt("power_mode", -1);
+            } catch (Throwable ignored) {
+            }
+        }
+        return -1;
+    }
+
+    public static boolean isEffectiveGestureBarEnabled() {
+        Boolean cached = liveGestureBar;
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        Context ctx = getAnyContext();
+        if (ctx != null) {
+            try {
+                int globalVal = Settings.Global.getInt(ctx.getContentResolver(), GLOBAL_KEY_GESTURE_BAR, UNSET_SENTINEL);
+                if (globalVal == 0 || globalVal == 1) {
+                    return globalVal == 1;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        SharedPreferences remote = w3.a.a;
+        if (remote != null) {
+            try {
+                return remote.getBoolean("gesture_bar_enabled", false);
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static Context getAnyContext() {
+        Context ctx = SystemContextHooker.INSTANCE.getContext();
+        if (ctx != null) {
+            return ctx;
+        }
+        ctx = sProcessContext;
+        if (ctx != null) {
+            return ctx;
+        }
+        ctx = resolveContext(null);
+        if (ctx != null) {
+            sProcessContext = ctx;
+        }
+        return ctx;
+    }
+
+    private static void registerLiveConfigReceiverIfNeeded(final Context ctx, final boolean isSystemServer) {
+        if (ctx == null || !CONFIG_RECEIVER_REGISTERED.compareAndSet(false, true)) {
+            return;
+        }
+        sProcessContext = ctx;
+        try {
+            IntentFilter filter = new IntentFilter(ACTION_CONFIG_CHANGED);
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    if (intent == null) {
+                        return;
+                    }
+                    boolean hasMode = intent.hasExtra("power_mode");
+                    boolean hasGesture = intent.hasExtra("gesture_bar_enabled");
+                    if (hasMode) {
+                        int pm = intent.getIntExtra("power_mode", -1);
+                        livePowerMode = Integer.valueOf(pm);
+                        if (isSystemServer) {
+                            long token = Binder.clearCallingIdentity();
+                            try {
+                                Settings.Global.putInt(ctx.getContentResolver(), GLOBAL_KEY_POWER_MODE, pm);
+                            } catch (Throwable ignored) {
+                            } finally {
+                                Binder.restoreCallingIdentity(token);
+                            }
+                            if (pm == 0) {
+                                healAndBindAsync("uiSwitchToGemini");
+                            }
+                        }
+                    }
+                    if (hasGesture) {
+                        boolean gb = intent.getBooleanExtra("gesture_bar_enabled", false);
+                        liveGestureBar = Boolean.valueOf(gb);
+                        if (isSystemServer) {
+                            long token = Binder.clearCallingIdentity();
+                            try {
+                                Settings.Global.putInt(ctx.getContentResolver(), GLOBAL_KEY_GESTURE_BAR, gb ? 1 : 0);
+                            } catch (Throwable ignored) {
+                            } finally {
+                                Binder.restoreCallingIdentity(token);
+                            }
+                        }
+                    }
+                    logD("Live config updated (" + (isSystemServer ? "system_server" : "SystemUI") + "): powerMode=" + livePowerMode + ", gestureBar=" + liveGestureBar);
+                }
+            };
+            try {
+                // 2 = Context.RECEIVER_EXPORTED (required on Android 14 / 15 for cross-app broadcasts)
+                ctx.registerReceiver(receiver, filter, 2);
+            } catch (Throwable tr) {
+                ctx.registerReceiver(receiver, filter);
+            }
+            logD("Registered live config receiver in " + (isSystemServer ? "system_server" : "SystemUI"));
+        } catch (Throwable tr) {
+            CONFIG_RECEIVER_REGISTERED.set(false);
+            logE("registerLiveConfigReceiver failed: " + tr.getMessage(), null);
+        }
+    }
+
     // ==================== Boot & User-Unlock Self-Heal ====================
 
     public static void onSystemReady() {
@@ -172,6 +478,28 @@ public final class ColorOs15Fix {
                 try {
                     Context ctx = SystemContextHooker.INSTANCE.getContext();
                     if (ctx != null) {
+                        registerLiveConfigReceiverIfNeeded(ctx, true);
+                        // Seed Settings.Global on boot if unset so SystemUI & UI always share a live source of truth
+                        long token = Binder.clearCallingIdentity();
+                        try {
+                            ContentResolver cr = ctx.getContentResolver();
+                            int curPm = Settings.Global.getInt(cr, GLOBAL_KEY_POWER_MODE, UNSET_SENTINEL);
+                            SharedPreferences remote = w3.a.a;
+                            if (curPm == UNSET_SENTINEL && remote != null && remote.contains("power_mode")) {
+                                int seedPm = remote.getInt("power_mode", -1);
+                                Settings.Global.putInt(cr, GLOBAL_KEY_POWER_MODE, seedPm);
+                                livePowerMode = Integer.valueOf(seedPm);
+                            }
+                            int curGb = Settings.Global.getInt(cr, GLOBAL_KEY_GESTURE_BAR, UNSET_SENTINEL);
+                            if (curGb == UNSET_SENTINEL && remote != null && remote.contains("gesture_bar_enabled")) {
+                                boolean seedGb = remote.getBoolean("gesture_bar_enabled", false);
+                                Settings.Global.putInt(cr, GLOBAL_KEY_GESTURE_BAR, seedGb ? 1 : 0);
+                                liveGestureBar = Boolean.valueOf(seedGb);
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            Binder.restoreCallingIdentity(token);
+                        }
                         try {
                             IntentFilter filter = new IntentFilter("android.intent.action.USER_UNLOCKED");
                             ctx.registerReceiver(new BroadcastReceiver() {
@@ -276,6 +604,12 @@ public final class ColorOs15Fix {
             if (arg0 == null && HookGuard.INSTANCE.powerMode() == 0) {
                 Context ctx = SystemContextHooker.INSTANCE.getContext();
                 if (ctx != null && isPackageInstalled(ctx, GSA_PKG)) {
+                    // If the user is actively inside System Settings / Default App Picker manually switching
+                    // default assistant (e.g. back to Breeno/小布 or None), respect their explicit choice!
+                    if (isUserInAssistantSettings(ctx)) {
+                        logD("Allowing user-initiated default assistant change in Settings");
+                        return chain.proceed();
+                    }
                     logD("VIMS tried to clear voice_interaction_service (setCurInteractor null); preserving Google");
                     long token = Binder.clearCallingIdentity();
                     try {
@@ -290,6 +624,35 @@ public final class ColorOs15Fix {
             logE("onSetCurInteractor error: " + tr.getMessage(), null);
         }
         return chain.proceed();
+    }
+
+    private static boolean isUserInAssistantSettings(Context ctx) {
+        if (ctx == null) {
+            return false;
+        }
+        long token = Binder.clearCallingIdentity();
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService("activity");
+            if (am == null) {
+                return false;
+            }
+            List<ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(2);
+            if (tasks == null || tasks.isEmpty()) {
+                return false;
+            }
+            ActivityManager.RunningTaskInfo top = tasks.get(0);
+            if (top != null && top.topActivity != null) {
+                String pkg = top.topActivity.getPackageName();
+                return "com.android.settings".equals(pkg)
+                        || "com.android.permissioncontroller".equals(pkg)
+                        || "com.google.android.permissioncontroller".equals(pkg)
+                        || "com.oplus.uxdesign".equals(pkg);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+        return false;
     }
 
     static Object onHandleUserStop(XposedInterface.Chain chain) throws Throwable {
@@ -441,6 +804,27 @@ public final class ColorOs15Fix {
         if (totalHooked == 0) {
             logE("GestureBarHooker: no gesture bar target classes found in SystemUI", null);
         }
+
+        // Proactively attach live config receiver in SystemUI as soon as Application context is ready
+        Thread regThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                for (int i = 0; i < 15; i++) {
+                    Context sysUiCtx = resolveContext(null);
+                    if (sysUiCtx != null) {
+                        registerLiveConfigReceiverIfNeeded(sysUiCtx, false);
+                        return;
+                    }
+                    try {
+                        Thread.sleep(400L);
+                    } catch (InterruptedException ie) {
+                        return;
+                    }
+                }
+            }
+        }, "OplusHook-SysUiCfg");
+        regThread.setDaemon(true);
+        regThread.start();
     }
 
     static Object onGestureHasListeners(XposedInterface.Chain chain) throws Throwable {
@@ -450,12 +834,35 @@ public final class ColorOs15Fix {
         return chain.proceed();
     }
 
-    static Object onGestureLongPress(XposedInterface.Chain chain, int entryPoint) throws Throwable {
+    static Object onGestureLongPress(XposedInterface.Chain chain, int entryPoint, boolean notifyLauncher) throws Throwable {
         if (!HookGuard.INSTANCE.shouldInterceptGestureBar()) {
             return chain.proceed();
         }
-        handleCircleToSearchTrigger(chain.getThisObject(), entryPoint);
+        Object thisObj = chain.getThisObject();
+        if (notifyLauncher && thisObj != null) {
+            notifyOverviewProxyLongPress(thisObj.getClass().getClassLoader());
+        }
+        handleCircleToSearchTrigger(thisObj, entryPoint);
         return null;
+    }
+
+    private static void notifyOverviewProxyLongPress(ClassLoader cl) {
+        if (cl == null) {
+            return;
+        }
+        try {
+            Class<?> depCls = XposedApi.INSTANCE.findClass("com.android.systemui.Dependency", cl);
+            Class<?> proxyCls = XposedApi.INSTANCE.findClass("com.android.systemui.recents.OverviewProxyService", cl);
+            if (depCls != null && proxyCls != null) {
+                Method getMethod = depCls.getMethod("get", Class.class);
+                Object proxy = getMethod.invoke(null, proxyCls);
+                if (proxy != null) {
+                    Method notify = proxyCls.getMethod("notifyHomeHandleTriggerLongPress");
+                    notify.invoke(proxy);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void handleCircleToSearchTrigger(Object thisObj, final int entryPoint) {
@@ -469,6 +876,7 @@ public final class ColorOs15Fix {
 
         Context ctx = resolveContext(thisObj);
         if (ctx != null) {
+            registerLiveConfigReceiverIfNeeded(ctx, false);
             w3.a.L(ctx);
         }
         Thread t = new Thread(new Runnable() {
@@ -1150,9 +1558,9 @@ public final class ColorOs15Fix {
                     case 20:
                         return onGestureHasListeners(chain);
                     case 21:
-                        return onGestureLongPress(chain, 1);
+                        return onGestureLongPress(chain, 1, true);
                     case 22:
-                        return onGestureLongPress(chain, 1);
+                        return onGestureLongPress(chain, 1, false);
                     case 30:
                         return onOplusSpeechMessage(chain);
                     case 31:

@@ -85,6 +85,22 @@ public class ActivityManager {
     "android/app/KeyguardManager.java": "package android.app; public class KeyguardManager { public boolean isKeyguardLocked() { return false; } }",
     "android/content/ComponentName.java": "package android.content; public final class ComponentName { public ComponentName(String pkg, String cls) {} public String getPackageName() { return null; } public String getClassName() { return null; } public String flattenToString() { return null; } }",
     "android/content/ContentResolver.java": "package android.content; public abstract class ContentResolver {}",
+    "android/content/SharedPreferences.java": """package android.content;
+import java.util.Map;
+public interface SharedPreferences {
+    Map<String, ?> getAll();
+    int getInt(String key, int defValue);
+    boolean getBoolean(String key, boolean defValue);
+    boolean contains(String key);
+    Editor edit();
+    interface Editor {
+        Editor putInt(String key, int value);
+        Editor putBoolean(String key, boolean value);
+        Editor clear();
+        void apply();
+        boolean commit();
+    }
+}""",
     "android/content/Intent.java": """package android.content;
 public class Intent {
     public static final String ACTION_ASSIST = "android.intent.action.ASSIST";
@@ -94,6 +110,11 @@ public class Intent {
     public Intent setComponent(ComponentName comp) { return this; }
     public ComponentName getComponent() { return null; }
     public Intent addFlags(int flags) { return this; }
+    public Intent putExtra(String name, int value) { return this; }
+    public Intent putExtra(String name, boolean value) { return this; }
+    public int getIntExtra(String name, int defaultValue) { return defaultValue; }
+    public boolean getBooleanExtra(String name, boolean defaultValue) { return defaultValue; }
+    public boolean hasExtra(String name) { return false; }
 }""",
     "android/content/BroadcastReceiver.java": "package android.content; public abstract class BroadcastReceiver { public abstract void onReceive(Context context, Intent intent); }",
     "android/content/IntentFilter.java": "package android.content; public class IntentFilter { public IntentFilter(String action) {} }",
@@ -107,10 +128,13 @@ public abstract class Context {
     public abstract ContentResolver getContentResolver();
     public abstract PackageManager getPackageManager();
     public abstract Object getSystemService(String name);
+    public abstract SharedPreferences getSharedPreferences(String name, int mode);
     public abstract boolean bindService(Intent service, ServiceConnection conn, int flags);
     public abstract void unbindService(ServiceConnection conn);
     public abstract void startActivity(Intent intent);
+    public abstract void sendBroadcast(Intent intent);
     public abstract Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter);
+    public abstract Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, int flags);
 }""",
     "android/provider/Settings.java": """package android.provider;
 import android.content.ContentResolver;
@@ -119,10 +143,19 @@ public final class Settings {
         public static String getString(ContentResolver cr, String name) { return null; }
         public static boolean putString(ContentResolver cr, String name, String value) { return true; }
     }
+    public static final class Global {
+        public static int getInt(ContentResolver cr, String name, int def) { return def; }
+        public static boolean putInt(ContentResolver cr, String name, int value) { return true; }
+    }
 }""",
     "android/util/Log.java": "package android.util; public final class Log { public static int d(String t, String m) { return 0; } public static int e(String t, String m) { return 0; } public static int e(String t, String m, Throwable tr) { return 0; } }",
     "i3/c.java": "package i3; public interface c {}",
+    "i3/l.java": "package i3; public final class l { public static final l a = new l(); }",
+    "t3/a.java": "package t3; public interface a extends i3.c { Object b(); }",
     "t3/c.java": "package t3; public interface c extends i3.c { Object g(Object obj); }",
+    "p0/m.java": "package p0; public interface m {}",
+    "d/a.java": "package d; public final class a { public volatile Object a; public final Object b = null; }",
+    "io/github/libxposed/service/XposedService.java": "package io.github.libxposed.service; import android.content.SharedPreferences; public final class XposedService { public SharedPreferences getRemotePreferences(String group) { return null; } }",
     "io/github/libxposed/api/XposedInterface.java": """package io.github.libxposed.api;
 import java.lang.reflect.Executable;
 import java.lang.reflect.InvocationTargetException;
@@ -195,23 +228,60 @@ public final class SystemContextHooker {
 }""",
     "w3/a.java": """package w3;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.os.Bundle;
 public abstract class a {
+    public static SharedPreferences a;
     public static boolean D(Object obj, Bundle bundle) { return false; }
     public static void L(Context context) {}
     public static void W() {}
+    public static p0.m q(p0.m mod, t3.a onClick) { return mod; }
 }""",
 }
 
 
 def run(cmd, cwd=ROOT):
-    print(">>", " ".join(cmd))
+    masked = []
+    skip_next = False
+    for tok in cmd:
+        if skip_next:
+            masked.append("***")
+            skip_next = False
+        else:
+            masked.append(tok)
+            if tok in ("--ksPass", "--ksKeyPass"):
+                skip_next = True
+    print(">>", " ".join(masked))
     res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.stdout.strip():
         print(res.stdout.strip())
     if res.returncode != 0:
         print("STDERR:", res.stderr)
         raise RuntimeError(f"Command failed with exit code {res.returncode}")
+
+
+def load_signing_args():
+    candidates = []
+    env_p = os.environ.get("OPLUS_SIGNING_PROPS")
+    if env_p:
+        candidates.append(env_p)
+
+    for p in candidates:
+        if p and os.path.exists(p):
+            props = {}
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        k, v = line.split("=", 1)
+                        props[k.strip()] = v.strip()
+            ks = props.get("storeFile")
+            alias = props.get("keyAlias")
+            sp = props.get("storePassword")
+            kp = props.get("keyPassword", sp)
+            if ks and os.path.exists(ks) and alias and sp:
+                return ["--ks", ks, "--ksAlias", alias, "--ksPass", sp, "--ksKeyPass", kp], True
+    return [], False
 
 
 def main():
@@ -365,6 +435,281 @@ def main():
     assert target_cs in txt, "ContextualSearchHooker target not found"
     open(csearch_path, "w", encoding="utf-8").write(txt.replace(target_cs, repl_cs, 1))
 
+    # 5i. HookGuard.smali -> delegate powerMode() & shouldInterceptGestureBar() to ColorOs15Fix live engine
+    hguard_path = os.path.join(dst_hook_smali, "HookGuard.smali")
+    txt = open(hguard_path, "r", encoding="utf-8").read()
+    old_pm = """.method public final powerMode()I
+    .locals 2
+
+    .line 1
+    sget-object p0, Lw3/a;->a:Landroid/content/SharedPreferences;
+
+    .line 2
+    .line 3
+    const/4 v0, -0x1
+
+    .line 4
+    if-eqz p0, :cond_0
+
+    .line 5
+    .line 6
+    const-string v1, "power_mode"
+
+    .line 7
+    .line 8
+    invoke-interface {p0, v1, v0}, Landroid/content/SharedPreferences;->getInt(Ljava/lang/String;I)I
+
+    .line 9
+    .line 10
+    .line 11
+    move-result p0
+
+    .line 12
+    return p0
+
+    .line 13
+    :cond_0
+    return v0
+.end method"""
+    new_pm = """.method public final powerMode()I
+    .locals 1
+
+    invoke-static {}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->getEffectivePowerMode()I
+    move-result v0
+    return v0
+.end method"""
+    assert old_pm in txt, "HookGuard.powerMode target not found"
+    txt = txt.replace(old_pm, new_pm, 1)
+
+    old_gb = """.method public final shouldInterceptGestureBar()Z
+    .locals 2
+
+    .line 1
+    sget-object p0, Lw3/a;->a:Landroid/content/SharedPreferences;
+
+    .line 2
+    .line 3
+    const/4 v0, 0x0
+
+    .line 4
+    if-eqz p0, :cond_0
+
+    .line 5
+    .line 6
+    const-string v1, "gesture_bar_enabled"
+
+    .line 7
+    .line 8
+    invoke-interface {p0, v1, v0}, Landroid/content/SharedPreferences;->getBoolean(Ljava/lang/String;Z)Z
+
+    .line 9
+    .line 10
+    .line 11
+    move-result p0
+
+    .line 12
+    return p0
+
+    .line 13
+    :cond_0
+    return v0
+.end method"""
+    new_gb = """.method public final shouldInterceptGestureBar()Z
+    .locals 1
+
+    invoke-static {}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->isEffectiveGestureBarEnabled()Z
+    move-result v0
+    return v0
+.end method"""
+    assert old_gb in txt, "HookGuard.shouldInterceptGestureBar target not found"
+    open(hguard_path, "w", encoding="utf-8").write(txt.replace(old_gb, new_gb, 1))
+
+    # 5j. App.smali -> capture UI app Context & attach RemotePreferences BEFORE triggering Compose recomposition
+    app_path = os.path.join(SMALI_OUT, "smali", "com", "xdreamllc", "oplus", "ui", "App.smali")
+    txt = open(app_path, "r", encoding="utf-8").read()
+    old_app_create = """    invoke-super {p0}, Landroid/app/Application;->onCreate()V"""
+    new_app_create = old_app_create + "\n\n    invoke-static {p0}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->onUiAppCreate(Landroid/content/Context;)V"
+    assert old_app_create in txt, "App.onCreate target not found"
+    txt = txt.replace(old_app_create, new_app_create, 1)
+
+    old_app_bind = """    iget-object v1, v0, Lg3/j;->b:Le0/z0;
+
+    .line 32
+    .line 33
+    sget v2, Lcom/xdreamllc/oplus/ui/MainActivity;->w:I
+
+    .line 34
+    .line 35
+    invoke-interface {v1, p1}, Le0/z0;->setValue(Ljava/lang/Object;)V
+
+    .line 36
+    .line 37
+    .line 38
+    iget-object v0, v0, Lg3/j;->a:Lcom/xdreamllc/oplus/ui/MainActivity;
+
+    .line 39
+    .line 40
+    iget-object v0, v0, Lcom/xdreamllc/oplus/ui/MainActivity;->v:Ld/a;
+
+    .line 41
+    .line 42
+    if-eqz v0, :cond_0
+
+    .line 43
+    .line 44
+    invoke-virtual {v0, p1}, Ld/a;->a(Lio/github/libxposed/service/XposedService;)V"""
+    new_app_bind = """    iget-object v1, v0, Lg3/j;->b:Le0/z0;
+
+    iget-object v0, v0, Lg3/j;->a:Lcom/xdreamllc/oplus/ui/MainActivity;
+
+    iget-object v0, v0, Lcom/xdreamllc/oplus/ui/MainActivity;->v:Ld/a;
+
+    if-eqz v0, :cond_0
+
+    invoke-virtual {v0, p1}, Ld/a;->a(Lio/github/libxposed/service/XposedService;)V
+
+    sget v2, Lcom/xdreamllc/oplus/ui/MainActivity;->w:I
+
+    invoke-interface {v1, p1}, Le0/z0;->setValue(Ljava/lang/Object;)V"""
+    assert old_app_bind in txt, "App.onServiceBind target not found"
+    open(app_path, "w", encoding="utf-8").write(txt.replace(old_app_bind, new_app_bind, 1))
+
+    # 5k. d/a.smali -> dual-write + live broadcast without stale local overwrite
+    da_path = os.path.join(SMALI_OUT, "smali", "d", "a.smali")
+    txt = open(da_path, "r", encoding="utf-8").read()
+    idx_da_a = txt.index(".method public a(Lio/github/libxposed/service/XposedService;)V")
+    new_da_tail = """.method public a(Lio/github/libxposed/service/XposedService;)V
+    .locals 0
+
+    invoke-static {p0, p1}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->uiOnServiceBind(Ld/a;Lio/github/libxposed/service/XposedService;)V
+    return-void
+.end method
+
+.method public b(I)V
+    .locals 0
+
+    invoke-static {p0, p1}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->uiSetPowerMode(Ld/a;I)V
+    return-void
+.end method
+"""
+    open(da_path, "w", encoding="utf-8").write(txt[:idx_da_a] + new_da_tail)
+
+    # 5l. g3/a.smali -> route gesture_bar_enabled toggle through ColorOs15Fix.uiSetGestureEnabled
+    g3a_path = os.path.join(SMALI_OUT, "smali", "g3", "a.smali")
+    txt = open(g3a_path, "r", encoding="utf-8").read()
+    old_g3a = """    if-eqz p0, :cond_1
+
+    .line 46
+    .line 47
+    iget-object p1, p0, Ld/a;->a:Ljava/lang/Object;
+
+    .line 48
+    .line 49
+    check-cast p1, Landroid/content/SharedPreferences;
+
+    .line 50
+    .line 51
+    if-nez p1, :cond_0
+
+    .line 52
+    .line 53
+    iget-object p0, p0, Ld/a;->b:Ljava/lang/Object;
+
+    .line 54
+    .line 55
+    move-object p1, p0
+
+    .line 56
+    check-cast p1, Landroid/content/SharedPreferences;
+
+    .line 57
+    .line 58
+    :cond_0
+    invoke-interface {p1}, Landroid/content/SharedPreferences;->edit()Landroid/content/SharedPreferences$Editor;
+
+    .line 59
+    .line 60
+    .line 61
+    move-result-object p0
+
+    .line 62
+    const-string p1, "gesture_bar_enabled"
+
+    .line 63
+    .line 64
+    invoke-interface {p0, p1, v3}, Landroid/content/SharedPreferences$Editor;->putBoolean(Ljava/lang/String;Z)Landroid/content/SharedPreferences$Editor;
+
+    .line 65
+    .line 66
+    .line 67
+    move-result-object p0
+
+    .line 68
+    invoke-interface {p0}, Landroid/content/SharedPreferences$Editor;->apply()V"""
+    new_g3a = """    if-eqz p0, :cond_1
+
+    invoke-static {p0, v3}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->uiSetGestureEnabled(Ld/a;Z)V"""
+    assert old_g3a in txt, "g3/a.smali target not found"
+    open(g3a_path, "w", encoding="utf-8").write(txt.replace(old_g3a, new_g3a, 1))
+
+    # 5m. MainActivity.smali -> read authoritative initial values + make entire gesture toggle card clickable
+    txt = open(main_path, "r", encoding="utf-8").read()
+    old_main_pm = """    const-string v3, "power_mode"
+
+    .line 160
+    .line 161
+    const/4 v12, -0x1
+
+    .line 162
+    invoke-interface {v6, v3, v12}, Landroid/content/SharedPreferences;->getInt(Ljava/lang/String;I)I
+
+    .line 163
+    .line 164
+    .line 165
+    move-result v3"""
+    new_main_pm = """    iget-object v3, v2, Lcom/xdreamllc/oplus/ui/MainActivity;->v:Ld/a;
+    invoke-static {v3}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->uiGetPowerMode(Ld/a;)I
+    move-result v3"""
+    assert old_main_pm in txt, "MainActivity power_mode init target not found"
+    txt = txt.replace(old_main_pm, new_main_pm, 1)
+
+    old_main_gb = """    const-string v6, "gesture_bar_enabled"
+
+    .line 220
+    .line 221
+    invoke-interface {v11, v6, v9}, Landroid/content/SharedPreferences;->getBoolean(Ljava/lang/String;Z)Z
+
+    .line 222
+    .line 223
+    .line 224
+    move-result v6"""
+    new_main_gb = """    iget-object v6, v2, Lcom/xdreamllc/oplus/ui/MainActivity;->v:Ld/a;
+    invoke-static {v6}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->uiGetGestureEnabled(Ld/a;)Z
+    move-result v6"""
+    assert old_main_gb in txt, "MainActivity gesture_bar_enabled init target not found"
+    txt = txt.replace(old_main_gb, new_main_gb, 1)
+
+    old_toggle_card = """    invoke-static {v5, v9, v11, v12, v4}, Lw3/a;->k(Lp0/m;FJLw0/y;)Lp0/m;
+
+    .line 204
+    .line 205
+    .line 206
+    move-result-object v4
+
+    .line 207
+    const/16 v5, 0xe"""
+    new_toggle_card = """    invoke-static {v5, v9, v11, v12, v4}, Lw3/a;->k(Lp0/m;FJLw0/y;)Lp0/m;
+
+    move-result-object v4
+
+    invoke-static {v4, v2, v3}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->makeToggleCardClickable(Lp0/m;ZLt3/c;)Lp0/m;
+
+    move-result-object v4
+
+    const/16 v5, 0xe"""
+    assert old_toggle_card in txt, "MainActivity.m toggle card target not found"
+    open(main_path, "w", encoding="utf-8").write(txt.replace(old_toggle_card, new_toggle_card, 1))
+
 
     # 6. Assemble patched smali via apktool b, then merge with ColorOs15Fix dex via D8
     tmp_apk = os.path.join(BUILD_DIR, "tmp_apktool.apk")
@@ -424,9 +769,11 @@ def main():
                 zi.external_attr = info.external_attr
                 zout.writestr(zi, data)
 
-    # 8. Zipalign + V1/V2/V3 Sign via uber-apk-signer
-    run([JAVA, "-jar", SIGNER, "-a", unsigned_apk, "-o", BUILD_DIR])
-    signed_src = os.path.join(BUILD_DIR, "unsigned-aligned-debugSigned.apk")
+    # 8. Zipalign + V1/V2/V3 Sign via uber-apk-signer (uses release keystore if configured)
+    sign_extra, is_custom_ks = load_signing_args()
+    run([JAVA, "-jar", SIGNER, "-a", unsigned_apk, "-o", BUILD_DIR] + sign_extra)
+    signed_name = "unsigned-aligned-signed.apk" if is_custom_ks else "unsigned-aligned-debugSigned.apk"
+    signed_src = os.path.join(BUILD_DIR, signed_name)
     final_apk = os.path.join(ROOT, "Oplus_Assistant_Hook_ColorOS15.apk")
     shutil.copy2(signed_src, final_apk)
     print("SUCCESS! Built signed APK:", final_apk, "size=", os.path.getsize(final_apk))

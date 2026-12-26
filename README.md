@@ -34,6 +34,9 @@
    - 拦截 ColorOS `VoiceInteractionManagerServiceStub` 在开机 Direct Boot、解锁或清理后台时将 `voice_interaction_service` 清空的行为，并同步补齐 `voice_recognition_service`。
 4. **Gemini 与一圈即搜屏幕互斥防抢屏**
    - 触发一圈即搜时自动收起残留 Gemini 会话并在 `ActivityStarter.executeRequest` 层拦截延迟到达的旧 `FloatyActivity` 请求，彻底消除解锁后两者抢占前台焦点的问题。
+5. **跨进程实时热切换与交互优化（v2.3.1）**
+   - 新增实时广播 + `Settings.Global` + `RemotePreferences` 双写同步机制，切换「电源键长按替换」模式或「手势指示条替换」开关即时跨进程生效，无需重启即可热切换；
+   - 底部手势开关卡片支持整行点击切换，并在进入系统默认数字助理设置手动切回小布/无时自动放行。
 
 ---
 
