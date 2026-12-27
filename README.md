@@ -11,6 +11,14 @@
 
 ---
 
+## 界面预览
+
+<div align="center">
+  <img src="assets/preview_ui.jpg" width="320" alt="Oplus Assistant Hook 昼儿暖奶油磨砂主题预览" />
+</div>
+
+---
+
 ## 实测机型与兼容性说明
 
 | 机型 / 代号 | 系统版本 | Android 版本 | Root / 框架环境 | 状态 |
