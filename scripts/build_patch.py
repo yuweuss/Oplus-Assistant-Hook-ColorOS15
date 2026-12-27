@@ -6,27 +6,26 @@ import zipfile
 from PIL import Image, ImageDraw
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TOOLS_DIR = os.environ.get("OPLUS_HOOK_TOOLS", os.path.join(ROOT, "tools"))
-BUNDLED_JDK = os.path.join(TOOLS_DIR, "jdk-21.0.13.1+2")
-JAVA_HOME = BUNDLED_JDK if os.path.exists(BUNDLED_JDK) else os.environ.get("JAVA_HOME", BUNDLED_JDK)
-JDK = os.path.join(JAVA_HOME, "bin")
-EXE_EXT = ".exe" if os.name == "nt" else ""
-JAVA = os.path.join(JDK, "java" + EXE_EXT) if os.path.exists(os.path.join(JDK, "java" + EXE_EXT)) else "java"
-JAVAC = os.path.join(JDK, "javac" + EXE_EXT) if os.path.exists(os.path.join(JDK, "javac" + EXE_EXT)) else "javac"
+BUNDLED_JDK = os.path.join(os.path.dirname(ROOT), "oplus-hook", "tools", "jdk-21.0.13.1+2", "bin")
+JDK_BIN = BUNDLED_JDK if os.path.exists(os.path.join(BUNDLED_JDK, "javac.exe")) else os.path.join(os.environ.get("JAVA_HOME", ""), "bin")
+JAVA = os.path.join(JDK_BIN, "java.exe") if os.path.exists(os.path.join(JDK_BIN, "java.exe")) else "java"
+JAVAC = os.path.join(JDK_BIN, "javac.exe") if os.path.exists(os.path.join(JDK_BIN, "javac.exe")) else "javac"
+TOOLS_DIR = os.path.join(ROOT, "tools") if os.path.exists(os.path.join(ROOT, "tools", "apktool.jar")) else os.path.join(os.path.dirname(ROOT), "oplus-hook", "tools")
 APKTOOL = os.path.join(TOOLS_DIR, "apktool.jar")
 R8 = os.path.join(TOOLS_DIR, "r8.jar")
 SIGNER = os.path.join(TOOLS_DIR, "signer.jar")
-ORIG_APK = os.path.join(ROOT, "orig", "Oplus_Assistant_Hook.apk")
+ORIG_APK = os.path.join(ROOT, "orig", "Oplus_Assistant_Hook.apk") if os.path.exists(os.path.join(ROOT, "orig", "Oplus_Assistant_Hook.apk")) else os.path.join(os.path.dirname(ROOT), "oplus-hook", "orig", "Oplus_Assistant_Hook.apk")
 
-WORK_DIR = os.path.join(ROOT, "build")
-STUBS_DIR = os.path.join(WORK_DIR, "stubs")
+PATCH_DIR = os.path.join(ROOT, "build_tmp")
+STUBS_DIR = os.path.join(PATCH_DIR, "stubs")
 SRC_DIR = os.path.join(ROOT, "src")
-CLS_DIR = os.path.join(WORK_DIR, "classes")
-DEX_DIR = os.path.join(WORK_DIR, "dex")
-BAK_DIR = os.path.join(WORK_DIR, "smali_gen")
-SMALI_OUT = os.path.join(WORK_DIR, "smali_build")
+CLS_DIR = os.path.join(PATCH_DIR, "classes")
+DEX_DIR = os.path.join(PATCH_DIR, "dex")
+BAK_DIR = os.path.join(PATCH_DIR, "smali_gen")
+SMALI_OUT = os.path.join(ROOT, "smali_build")
 BUILD_DIR = os.path.join(ROOT, "dist")
-ICON_MASTER = os.path.join(ROOT, "assets", "icon_master.png")
+ICON_MASTER = os.path.join(ROOT, "assets", "logo.png")
+WATERMARK_SRC = os.path.join(ROOT, "assets", "zhouer_watermark_src.jpg")
 LAUNCHER_ICON_SIZES = {
     "res/9w.png": 48,
     "res/yn.png": 72,
@@ -34,6 +33,61 @@ LAUNCHER_ICON_SIZES = {
     "res/RJ.png": 144,
     "res/o-.png": 192,
 }
+
+ZHOUER_THEME_COLORS = {
+    # Active & accent colors -> Warm Caramel / Honey-Cream
+    "0xff34a853L": "0xffde7b24L",
+    "0xff4285f4L": "0xffde7b24L",
+    "0xfff0faf0L": "0xe0fff2e0L",
+    "0xffeffaefL": "0xe0fff2e0L",
+    "0xfffff8e1L": "0xe0fff2e0L",
+    "0xffff9500L": "0xffc96d1eL",
+    "0xffffa000L": "0xffc96d1eL",
+    # Card surfaces & borders -> Frosted Translucent Cream Glass
+    "0xfffafafaL": "0xd4fffdf8L",
+    "0xfff5f5f5L": "0xc6f6eadbL",
+    "0xffe0e0e0L": "0xffe8d5beL",
+    "0xffeeeeeeL": "0xffe9d8c4L",
+    # Typography -> Warm Espresso / Cocoa / Taupe
+    "0xff1a1a1aL": "0xff3b2618L",
+    "0xff666666L": "0xff85674fL",
+    "0xff888888L": "0xff85674fL",
+    "0xff999999L": "0xffa88d75L",
+    "0xffbbbbbbL": "0xffbfa68fL",
+    "0xffccccccL": "0xffd6c2acL",
+}
+
+
+def render_zhouer_watermark_png(src_path, target_width=720):
+    img = Image.open(src_path).convert("RGBA")
+    w, h = img.size
+    new_h = max(1, int(round(h * (target_width / float(w)))))
+    img = img.resize((target_width, new_h), Image.Resampling.LANCZOS)
+    px = img.load()
+    for y in range(new_h):
+        # Soft top edge fade (0..18% height) so the watermark dissolves gracefully upward
+        v_fade = min(1.0, y / (new_h * 0.18)) if y < new_h * 0.18 else 1.0
+        for x in range(target_width):
+            r, g, b, _ = px[x, y]
+            # Soft left edge fade (0..14% width)
+            h_fade = min(1.0, x / (target_width * 0.14)) if x < target_width * 0.14 else 1.0
+            # Knock out white paper background smoothly
+            mx = max(r, g, b)
+            mn = min(r, g, b)
+            sat = mx - mn
+            lum = (r * 299 + g * 587 + b * 114) / 1000.0
+            if lum > 238 and sat < 26:
+                bg_alpha = 0.0
+            elif lum > 218 and sat < 32:
+                bg_alpha = max(0.0, min(1.0, (238.0 - lum) / 20.0))
+            else:
+                bg_alpha = 1.0
+            # Gentle ~18% opacity watermark matching the warm frosted glass reference
+            final_a = int(round(255.0 * 0.19 * bg_alpha * v_fade * h_fade))
+            px[x, y] = (r, g, b, final_a)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
 
 
 def render_launcher_icon_png(master_path, size):
@@ -83,6 +137,19 @@ public class ActivityManager {
     public List<RunningTaskInfo> getRunningTasks(int maxNum) { return null; }
 }""",
     "android/app/KeyguardManager.java": "package android.app; public class KeyguardManager { public boolean isKeyguardLocked() { return false; } }",
+    "android/content/res/AssetManager.java": "package android.content.res; import java.io.InputStream; import java.io.IOException; public final class AssetManager { public InputStream open(String fileName) throws IOException { return null; } }",
+    "android/graphics/Bitmap.java": "package android.graphics; public final class Bitmap { public int getWidth() { return 0; } public int getHeight() { return 0; } public boolean isRecycled() { return false; } }",
+    "android/graphics/BitmapFactory.java": "package android.graphics; import java.io.InputStream; public class BitmapFactory { public static Bitmap decodeStream(InputStream is) { return null; } }",
+    "android/graphics/ColorFilter.java": "package android.graphics; public class ColorFilter {}",
+    "android/graphics/Paint.java": "package android.graphics; public class Paint { public static final int ANTI_ALIAS_FLAG = 1; public static final int FILTER_BITMAP_FLAG = 2; public Paint(int flags) {} public void setAlpha(int a) {} public ColorFilter setColorFilter(ColorFilter f) { return f; } }",
+    "android/graphics/Rect.java": "package android.graphics; public final class Rect { public int left, top, right, bottom; public int width() { return right - left; } public int height() { return bottom - top; } }",
+    "android/graphics/RectF.java": "package android.graphics; public class RectF { public RectF(float l, float t, float r, float b) {} }",
+    "android/graphics/Canvas.java": "package android.graphics; public class Canvas { public void drawBitmap(Bitmap bitmap, Rect src, RectF dst, Paint paint) {} }",
+    "android/graphics/drawable/Drawable.java": "package android.graphics.drawable; import android.graphics.*; public abstract class Drawable { public abstract void draw(Canvas canvas); public abstract void setAlpha(int alpha); public abstract void setColorFilter(ColorFilter cf); public abstract int getOpacity(); public final Rect getBounds() { return null; } public void setBounds(Rect bounds) {} }",
+    "android/graphics/drawable/GradientDrawable.java": "package android.graphics.drawable; import android.graphics.*; public class GradientDrawable extends Drawable { public enum Orientation { TOP_BOTTOM } public GradientDrawable(Orientation o, int[] colors) {} public void draw(Canvas c) {} public void setAlpha(int a) {} public void setColorFilter(ColorFilter cf) {} public int getOpacity() { return -1; } }",
+    "android/view/View.java": "package android.view; import android.graphics.drawable.Drawable; public class View { public void setBackground(Drawable bg) {} }",
+    "android/view/Window.java": "package android.view; public abstract class Window { public abstract View getDecorView(); }",
+    "android/app/Activity.java": "package android.app; import android.content.res.AssetManager; import android.view.Window; public class Activity { public Window getWindow() { return null; } public AssetManager getAssets() { return null; } }",
     "android/content/ComponentName.java": "package android.content; public final class ComponentName { public ComponentName(String pkg, String cls) {} public String getPackageName() { return null; } public String getClassName() { return null; } public String flattenToString() { return null; } }",
     "android/content/ContentResolver.java": "package android.content; public abstract class ContentResolver {}",
     "android/content/SharedPreferences.java": """package android.content;
@@ -104,8 +171,11 @@ public interface SharedPreferences {
     "android/content/Intent.java": """package android.content;
 public class Intent {
     public static final String ACTION_ASSIST = "android.intent.action.ASSIST";
+    public static final String ACTION_VOICE_COMMAND = "android.intent.action.VOICE_COMMAND";
     public Intent() {}
     public Intent(String action) {}
+    public String getAction() { return null; }
+    public String getPackage() { return null; }
     public Intent setPackage(String pkg) { return this; }
     public Intent setComponent(ComponentName comp) { return this; }
     public ComponentName getComponent() { return null; }
@@ -117,7 +187,7 @@ public class Intent {
     public boolean hasExtra(String name) { return false; }
 }""",
     "android/content/BroadcastReceiver.java": "package android.content; public abstract class BroadcastReceiver { public abstract void onReceive(Context context, Intent intent); }",
-    "android/content/IntentFilter.java": "package android.content; public class IntentFilter { public IntentFilter(String action) {} }",
+    "android/content/IntentFilter.java": "package android.content; public class IntentFilter { public IntentFilter(String action) {} public void addAction(String action) {} }",
     "android/content/ServiceConnection.java": "package android.content; import android.os.IBinder; public interface ServiceConnection { void onServiceConnected(ComponentName name, IBinder service); void onServiceDisconnected(ComponentName name); }",
     "android/content/pm/PackageInfo.java": "package android.content.pm; public class PackageInfo {}",
     "android/content/pm/PackageManager.java": "package android.content.pm; public abstract class PackageManager { public abstract PackageInfo getPackageInfo(String pkg, int flags) throws Exception; }",
@@ -154,6 +224,21 @@ public final class Settings {
     "t3/a.java": "package t3; public interface a extends i3.c { Object b(); }",
     "t3/c.java": "package t3; public interface c extends i3.c { Object g(Object obj); }",
     "p0/m.java": "package p0; public interface m {}",
+    "e0/o.java": "package e0; public final class o { public void S(int key) {} public Object H() { return null; } public void b0(Object val) {} public void p(boolean end) {} }",
+    "e0/v0.java": "package e0; public final class v0 {}",
+    "e0/j.java": "package e0; public final class j { public static final v0 a = new v0(); }",
+    "e0/l2.java": "package e0; public interface l2 { Object getValue(); }",
+    "e0/z0.java": "package e0; public interface z0 extends l2 { void setValue(Object v); }",
+    "e0/h1.java": "package e0; public class h1 implements z0 { public Object getValue() { return null; } public void setValue(Object v) {} }",
+    "e0/b.java": "package e0; public final class b { public static h1 k(Object v) { return null; } }",
+    "androidx/compose/foundation/layout/c.java": "package androidx.compose.foundation.layout; public final class c { public static p0.m a(p0.m mod, float dp) { return mod; } }",
+    "com/xdreamllc/oplus/ui/MainActivity.java": """package com.xdreamllc.oplus.ui;
+public class MainActivity {
+    public d.a v;
+    public final void h(String info, e0.o composer, int changed) {}
+    public final void l(String title, String subtitle, e0.o composer, int changed) {}
+    public final void m(String title, String subtitle, boolean checked, t3.c onCheckedChange, e0.o composer, int changed) {}
+}""",
     "d/a.java": "package d; public final class a { public volatile Object a; public final Object b = null; }",
     "io/github/libxposed/service/XposedService.java": "package io.github.libxposed.service; import android.content.SharedPreferences; public final class XposedService { public SharedPreferences getRemotePreferences(String group) { return null; } }",
     "io/github/libxposed/api/XposedInterface.java": """package io.github.libxposed.api;
@@ -235,6 +320,7 @@ public abstract class a {
     public static boolean D(Object obj, Bundle bundle) { return false; }
     public static void L(Context context) {}
     public static void W() {}
+    public static void e(e0.o composer, p0.m mod) {}
     public static p0.m q(p0.m mod, t3.a onClick) { return mod; }
 }""",
 }
@@ -265,7 +351,7 @@ def load_signing_args():
     env_p = os.environ.get("OPLUS_SIGNING_PROPS")
     if env_p:
         candidates.append(env_p)
-
+    # Set OPLUS_SIGNING_PROPS env var to sign with a release keystore
     for p in candidates:
         if p and os.path.exists(p):
             props = {}
@@ -275,7 +361,7 @@ def load_signing_args():
                     if line and not line.startswith("#") and "=" in line:
                         k, v = line.split("=", 1)
                         props[k.strip()] = v.strip()
-            ks = props.get("storeFile")
+            ks = props.get("storeFile") or os.path.join(os.path.dirname(p), "Androidkey1")
             alias = props.get("keyAlias")
             sp = props.get("storePassword")
             kp = props.get("keyPassword", sp)
@@ -708,8 +794,54 @@ def main():
 
     const/16 v5, 0xe"""
     assert old_toggle_card in txt, "MainActivity.m toggle card target not found"
-    open(main_path, "w", encoding="utf-8").write(txt.replace(old_toggle_card, new_toggle_card, 1))
+    txt = txt.replace(old_toggle_card, new_toggle_card, 1)
 
+    # 5m2. Zhou-er Warm Frosted Glass Theme on MainActivity:
+    #   - Make Scaffold containerColor transparent (0x0L) so the Window background + Zhou-er watermark shines through
+    #   - Apply warm cream + caramel palette to cards, switches, borders, and typography
+    #   - Attach Window background gradient + Zhou-er watermark in MainActivity.onCreate
+    old_scaffold_bg = "    sget-wide v14, Lw0/l;->c:J"
+    new_scaffold_bg = "    const-wide/16 v14, 0x0"
+    assert old_scaffold_bg in txt, "MainActivity Scaffold containerColor target not found"
+    txt = txt.replace(old_scaffold_bg, new_scaffold_bg, 1)
+
+    old_oncreate = "    invoke-super {p0, p1}, Lb/k;->onCreate(Landroid/os/Bundle;)V"
+    new_oncreate = old_oncreate + "\n\n    invoke-static {p0}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->applyZhouErWindowTheme(Landroid/app/Activity;)V"
+    assert old_oncreate in txt, "MainActivity.onCreate target not found"
+    txt = txt.replace(old_oncreate, new_oncreate, 1)
+
+    for src_hex, dst_hex in ZHOUER_THEME_COLORS.items():
+        txt = txt.replace(src_hex, dst_hex)
+
+    open(main_path, "w", encoding="utf-8").write(txt)
+
+    # 5n. g3/l.smali -> render native Compose Voice Wakeup Replacement section + apply warm palette
+    g3l_path = os.path.join(SMALI_OUT, "smali", "g3", "l.smali")
+    txt = open(g3l_path, "r", encoding="utf-8").read()
+    old_g3l = """    invoke-virtual {v2, v3, v10, v13}, Lcom/xdreamllc/oplus/ui/MainActivity;->h(Ljava/lang/String;Le0/o;I)V"""
+    new_g3l = old_g3l + "\n\n    invoke-static {v2, v1, v10}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->renderVoiceWakeupSection(Lcom/xdreamllc/oplus/ui/MainActivity;Lp0/m;Le0/o;)V"
+    assert old_g3l in txt, "g3/l.smali voice wakeup injection target not found"
+    txt = txt.replace(old_g3l, new_g3l, 1)
+    for src_hex, dst_hex in ZHOUER_THEME_COLORS.items():
+        txt = txt.replace(src_hex, dst_hex)
+    open(g3l_path, "w", encoding="utf-8").write(txt)
+
+    # 5h. HookEntry.onPackageReady -> dispatch ColorOs15Fix.onPackageReady(pkg, cl) for OVoiceManagerService DSP wakeup
+    entry_path = os.path.join(dst_hook_smali, "HookEntry.smali")
+    txt = open(entry_path, "r", encoding="utf-8").read()
+    target_entry = """    invoke-interface {p1}, Lio/github/libxposed/api/XposedModuleInterface$PackageReadyParam;->getPackageName()Ljava/lang/String;
+
+    .line 7
+    .line 8
+    .line 9
+    move-result-object v0"""
+    repl_entry = target_entry + """
+
+    invoke-interface {p1}, Lio/github/libxposed/api/XposedModuleInterface$PackageReadyParam;->getClassLoader()Ljava/lang/ClassLoader;
+    move-result-object v1
+    invoke-static {v0, v1}, Lcom/xdreamllc/oplus/hook/ColorOs15Fix;->onPackageReady(Ljava/lang/String;Ljava/lang/ClassLoader;)V"""
+    assert target_entry in txt, "HookEntry.onPackageReady target not found"
+    open(entry_path, "w", encoding="utf-8").write(txt.replace(target_entry, repl_entry, 1))
 
     # 6. Assemble patched smali via apktool b, then merge with ColorOs15Fix dex via D8
     tmp_apk = os.path.join(BUILD_DIR, "tmp_apktool.apk")
@@ -726,12 +858,14 @@ def main():
     assert os.path.exists(new_dex), "Merged classes.dex missing"
     assert not os.path.exists(os.path.join(merged_dir, "classes2.dex")), "Unexpected multidex split"
 
-    # Pre-render 5 launcher icon densities from Option A master icon
+    # Pre-render 5 launcher icon densities from Option A master icon + Zhou-er UI watermark
     assert os.path.exists(ICON_MASTER), f"Master icon missing: {ICON_MASTER}"
+    assert os.path.exists(WATERMARK_SRC), f"Watermark source missing: {WATERMARK_SRC}"
     rendered_icons = {
         res_path: render_launcher_icon_png(ICON_MASTER, px_size)
         for res_path, px_size in LAUNCHER_ICON_SIZES.items()
     }
+    watermark_png = render_zhouer_watermark_png(WATERMARK_SRC, 720)
 
     # 7. Repackage byte-preserving original APK entries (including META-INF/xposed/* and uncompressed resources.arsc!)
     unsigned_apk = os.path.join(BUILD_DIR, "unsigned.apk")
@@ -759,6 +893,7 @@ def main():
                     "system\n"
                     "com.android.systemui\n"
                     "com.google.android.googlequicksearchbox\n"
+                    "com.oplus.ovoicemanager.wakeup\n"
                 )
                 zout.writestr(zi, scope_txt.encode("utf-8"))
             else:
@@ -768,6 +903,10 @@ def main():
                 zi.compress_type = info.compress_type
                 zi.external_attr = info.external_attr
                 zout.writestr(zi, data)
+        # Embed Zhou-er frosted watermark asset
+        zi_wm = zipfile.ZipInfo("assets/zhouer_watermark.png")
+        zi_wm.compress_type = zipfile.ZIP_STORED
+        zout.writestr(zi_wm, watermark_png)
 
     # 8. Zipalign + V1/V2/V3 Sign via uber-apk-signer (uses release keystore if configured)
     sign_extra, is_custom_ks = load_signing_args()

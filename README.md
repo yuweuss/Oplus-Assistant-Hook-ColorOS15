@@ -37,6 +37,12 @@
 5. **跨进程实时热切换与交互优化（v2.3.1）**
    - 新增实时广播 + `Settings.Global` + `RemotePreferences` 双写同步机制，切换「电源键长按替换」模式或「手势指示条替换」开关即时跨进程生效，无需重启即可热切换；
    - 底部手势开关卡片支持整行点击切换，并在进入系统默认数字助理设置手动切回小布/无时自动放行。
+6. **借壳小布硬件 DSP 零耗电语音唤醒 Gemini（v2.4.0）**
+   - Hook `com.oplus.ovoicemanager.wakeup`（`OVoiceManagerService`）统一唤醒出口，复用高通硬件 DSP 监听「小布小布」，**0 额外后台耗电、息屏可用、与小布 100% 互斥不抢屏**；
+   - 拦截后保留 `140ms` 麦克风释放缓冲并通过 `SHOW_SOURCE_PUSH_TO_TALK` + `invocation_type=3` 直接拉起 **Gemini 语音聆听模式**；
+   - 模块首页新增「小布语音唤醒替换」热切换开关：开启时喊「小布小布」直呼 Gemini，关闭即恢复小布助手。
+7. **昼儿小天使暖奶油磨砂 UI 主题（v2.4.0）**
+   - 重构模块内页视觉风格为暖奶油磨砂玻璃 + 焦糖橙高亮配色，并在页面右下角融入低透明度柔光人物水印，卡片半透明透底同时保持高对比可读性。
 
 ---
 
@@ -44,10 +50,11 @@
 
 1. 确保手机已安装 **Google** App（`com.google.android.googlequicksearchbox`）与 **Gemini**，且拥有 Root + **LSPosed**（支持 `libxposed` API 101/102 的新版 Zygisk LSPosed）。
 2. 从 [Releases](../../releases) 下载并安装 `Oplus_Assistant_Hook_ColorOS15.apk`（若手机开启了多开/工作资料沙盒，建议仅安装在主用户 `User 0`：`adb install --user 0 -r Oplus_Assistant_Hook_ColorOS15.apk`）。
-3. 在 **LSPosed** 中启用本模块，确认勾选以下 3 个推荐作用域：
+3. 在 **LSPosed** 中启用本模块，确认勾选以下 4 个推荐作用域：
    - `系统框架` (`system`)
    - `系统界面` (`com.android.systemui`)
    - `Google` (`com.google.android.googlequicksearchbox`)
+   - `语音唤醒` (`com.oplus.ovoicemanager.wakeup`)（如需使用「小布语音唤醒替换」）
 4. 打开模块桌面应用，将默认数字助理设为 **Google**，按需开启「电源键长按替换为 Gemini」与「手势指示条长按替换为一圈即搜」（同时在系统设置 → 系统导航方式中保持小白条开启）。
 5. **重启手机**使 `system_server` 与 `SystemUI` 钩子生效。
 
