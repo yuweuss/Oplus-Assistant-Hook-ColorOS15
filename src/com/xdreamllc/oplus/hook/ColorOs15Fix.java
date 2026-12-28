@@ -1431,6 +1431,7 @@ public final class ColorOs15Fix {
 
             int existingFloaty = removeTasksMatching(ctx, GSA_FLOATY);
             boolean sessionWasRunning = isVimsSessionRunning(vims);
+            boolean fastPathWedged = false;
             if (existingFloaty > 0 || sessionWasRunning) {
                 hideCurrentVimsSession(vims);
                 logD("Cleaned stale Gemini state before fresh launch (tasks=" + existingFloaty + ", sessionRunning=" + sessionWasRunning + ")");
@@ -1438,6 +1439,11 @@ public final class ColorOs15Fix {
                     Thread.sleep(55L);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
+                }
+                if (existingFloaty == 0 && isVimsSessionRunning(vims)) {
+                    logD("VIMS session stayed wedged after hide (Hans frozen/zombie); recycling VIMS binding");
+                    ensureGoogleVoiceSettings(ctx, true);
+                    settingsRepaired = true;
                 }
             }
 
@@ -1475,11 +1481,12 @@ public final class ColorOs15Fix {
                             return;
                         }
                     } else {
-                        logD("FloatyActivity did not reach top within 450ms (session wedged); resetting session cleanly");
+                        fastPathWedged = true;
+                        logD("FloatyActivity did not reach top within 450ms (session wedged/frozen); recycling VIMS & resetting session");
                         hideCurrentVimsSession(vims);
                         removeTasksMatching(ctx, GSA_FLOATY);
                         try {
-                            Thread.sleep(80L);
+                            Thread.sleep(60L);
                         } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt();
                         }
@@ -1487,7 +1494,7 @@ public final class ColorOs15Fix {
                 }
             }
 
-            // 4. Cold-Bind / Session Reset Recovery Path (never forceStopPackage!)
+            // 4. Cold-Bind / Session Reset Recovery Path (unfreezes Hans & heals zombie :interactor!)
             final CountDownLatch latch = new CountDownLatch(1);
             holdConn = new ServiceConnection() {
                 @Override
@@ -1503,6 +1510,7 @@ public final class ColorOs15Fix {
             try {
                 Intent bindIntent = new Intent("android.service.voice.VoiceInteractionService");
                 bindIntent.setComponent(new ComponentName(GSA_PKG, GSA_VIS_CLASS));
+                // 0x41 = BIND_AUTO_CREATE (1) | BIND_IMPORTANT (64) -> forces ColorOS Hans to unfreeze :interactor
                 holdBound = ctx.bindService(bindIntent, holdConn, 65);
             } catch (Throwable tr) {
                 logE("Cold-bind GsaVoiceInteractionService error: " + tr.getMessage(), null);
@@ -1515,32 +1523,44 @@ public final class ColorOs15Fix {
             if (vims == null) {
                 vims = getVimsInterface();
             }
-            if (vims != null && !isGsaActiveInVims(vims)) {
+            if (vims != null && (fastPathWedged || !isGsaActiveInVims(vims))) {
                 ensureGoogleVoiceSettings(ctx, true);
             }
 
             if (vims != null) {
-                for (int attempt = 1; attempt <= 5; attempt++) {
+                for (int attempt = 1; attempt <= 2; attempt++) {
                     if (lastC2sServerMs > lastPowerTriggerMs) {
                         return;
                     }
                     try {
-                        Thread.sleep(attempt == 1 ? 60L : 90L);
+                        Thread.sleep(attempt == 1 ? 140L : 260L);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         break;
                     }
                     if (dispatchVimsAssist(vims, keyguardLocked, voiceMode)) {
                         logD("Dispatched recovery VIMS.showSession (attempt=" + attempt + ", locked=" + keyguardLocked + ", voiceMode=" + voiceMode + ")");
-                        try {
-                            Thread.sleep(420L);
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
+                        for (int p = 0; p < 10; p++) {
+                            try {
+                                Thread.sleep(50L);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                            if (isTopTaskMatching(ctx, GSA_FLOATY) || lastC2sServerMs > lastPowerTriggerMs) {
+                                logD("Recovery VIMS.showSession succeeded on attempt=" + attempt + " in ~" + ((p + 1) * 50) + "ms");
+                                return;
+                            }
                         }
-                        if (isTopTaskMatching(ctx, GSA_FLOATY) || lastC2sServerMs > lastPowerTriggerMs) {
-                            return;
+                    }
+                    // Attempt 1 failed even after VIMS toggle -> :interactor itself is deadlocked/frozen!
+                    // Surgically restart ONLY :interactor (never touches user's Google :search tabs!)
+                    if (attempt == 1) {
+                        if (killStuckInteractorProcess(ctx)) {
+                            ensureGoogleVoiceSettings(ctx, true);
+                        } else {
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -1785,20 +1805,38 @@ public final class ColorOs15Fix {
         return removed;
     }
 
-    private static boolean launchGeminiFallbackActivity(Context ctx, boolean voiceMode, boolean keyguardLocked) {
-        if (voiceMode && !keyguardLocked) {
-            try {
-                Intent voiceCmd = new Intent(Intent.ACTION_VOICE_COMMAND);
-                voiceCmd.setPackage(GSA_PKG);
-                voiceCmd.addFlags(0x14200000);
-                ctx.startActivity(voiceCmd);
-                logD("Triggered Gemini via ACTION_VOICE_COMMAND voice fallback");
-                return true;
-            } catch (Throwable ignored) {
-            }
+    private static boolean killStuckInteractorProcess(Context ctx) {
+        if (ctx == null) {
+            return false;
         }
         try {
-            Intent floaty = new Intent(voiceMode ? Intent.ACTION_VOICE_COMMAND : Intent.ACTION_ASSIST);
+            ActivityManager am = (ActivityManager) ctx.getSystemService("activity");
+            if (am == null) {
+                return false;
+            }
+            List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+            if (procs == null) {
+                return false;
+            }
+            String targetProc = GSA_PKG + ":interactor";
+            for (int i = 0; i < procs.size(); i++) {
+                ActivityManager.RunningAppProcessInfo info = procs.get(i);
+                if (info != null && targetProc.equals(info.processName) && info.pid > 0) {
+                    Process.sendSignal(info.pid, 9);
+                    logD("Surgically recycled frozen/wedged " + targetProc + " (pid=" + info.pid + ")");
+                    return true;
+                }
+            }
+        } catch (Throwable tr) {
+            logE("killStuckInteractorProcess error: " + tr.getMessage(), null);
+        }
+        return false;
+    }
+
+    private static boolean launchGeminiFallbackActivity(Context ctx, boolean voiceMode, boolean keyguardLocked) {
+        try {
+            // Directly launch FloatyActivity (never ACTION_VOICE_COMMAND -> legacy HandsFreeActivity dead-end!)
+            Intent floaty = new Intent(Intent.ACTION_ASSIST);
             floaty.setComponent(new ComponentName(GSA_PKG, GSA_FLOATY));
             // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TOP | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
             floaty.addFlags(0x14200000);

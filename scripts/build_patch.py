@@ -112,7 +112,7 @@ STUB_FILES = {
     "android/os/Bundle.java": "package android.os; public final class Bundle extends BaseBundle {}",
     "android/os/Message.java": "package android.os; public final class Message { public int what; public Object obj; }",
     "android/os/SystemClock.java": "package android.os; public final class SystemClock { public static native long uptimeMillis(); public static native long elapsedRealtime(); }",
-    "android/os/Process.java": "package android.os; public class Process { public static final native int myUid(); }",
+    "android/os/Process.java": "package android.os; public class Process { public static final native int myUid(); public static final native void sendSignal(int pid, int signal); }",
     "android/os/PowerManager.java": """package android.os;
 public final class PowerManager {
     public boolean isInteractive() { return true; }
@@ -134,7 +134,12 @@ public class TaskInfo {
 import java.util.List;
 public class ActivityManager {
     public static class RunningTaskInfo extends TaskInfo {}
+    public static class RunningAppProcessInfo {
+        public String processName;
+        public int pid;
+    }
     public List<RunningTaskInfo> getRunningTasks(int maxNum) { return null; }
+    public List<RunningAppProcessInfo> getRunningAppProcesses() { return null; }
 }""",
     "android/app/KeyguardManager.java": "package android.app; public class KeyguardManager { public boolean isKeyguardLocked() { return false; } }",
     "android/content/res/AssetManager.java": "package android.content.res; import java.io.InputStream; import java.io.IOException; public final class AssetManager { public InputStream open(String fileName) throws IOException { return null; } }",
